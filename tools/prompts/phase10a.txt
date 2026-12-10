@@ -1,0 +1,1242 @@
+Phase 10a of SecureOS: SHARED MEMORY capability (for client windows). Do not ask questions; return complete, compact files.
+
+KERNEL
+1. cap.rs: Object::SharedMem(usize /*region id*/) (rights MAP). cap_info kind 8, detail = page count.
+2. kernel/src/shm.rs: global spin::Mutex<Vec<Region>>; Region { frames: Vec<PhysFrame> }. Regions are never freed in v1 (document it).
+3. Syscalls:
+   20 shm_create(mem_cap, pages): caller needs Memory + MAP; pages 1..=4096; counts against the caller's existing mem_pages/max_pages quota (same counter as mem_map); allocates zeroed frames; inserts a NEW capability SharedMem(id) with rights MAP|GRANT... NOTE: GRANT is a right on endpoints; for the region use rights MAP only. Returns the new handle in rax.
+   21 shm_map(shm_cap, vaddr): needs SharedMem + MAP; vaddr page aligned; whole range inside the shared window [0x4000_1C00_0000, 0x4000_1F00_0000) and unmapped; maps every frame USER|WRITABLE|NO_EXECUTE into the CURRENT process; returns page count. A region may be mapped by several processes (that is the point), but only once per process (track (pid, id) pairs; second map -> Denied).
+   A SharedMem capability travels to another process with the existing send(..., grant) path (sender's endpoint cap needs GRANT).
+   Lock order: SCHEDULER -> SHM -> FRAMES; never print while holding locks.
+4. main.rs: new endpoint EDITOR_IN. Spawn a new signed program "texteditor" after shell with caps: h0 COMPOSITOR SEND|GRANT badge 20, h1 EDITOR_IN RECV, h2 Memory{max_pages: 2048}. The compositor gets an extra cap h5 = EDITOR_IN SEND (so it can deliver events to the editor). Add "texteditor" to the signed list. Keep everything else.
+USERLAND
+5. lib.rs wrappers: shm_create(mem_cap, pages) -> Result<u64 handle>, shm_map(cap, vaddr) -> Result<u64 pages>, and send_with_grant(cap, bytes, grant_handle).
+Return: kernel/src/cap.rs, shm.rs, syscall.rs, process.rs (only if changed), main.rs; user/src/lib.rs.
+Current files:
+FILE: kernel/src/cap.rs
+```
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rights(u8);
+
+impl Rights {
+    pub const WRITE: Self = Self(1);
+    pub const SEND: Self = Self(2);
+    pub const RECV: Self = Self(4);
+    pub const GRANT: Self = Self(8);
+    pub const IN: Self = Self(16);
+    pub const OUT: Self = Self(32);
+    pub const MAP: Self = Self(64);
+
+    pub const fn from_bits(bits: u64) -> Option<Self> {
+        if bits & !0x7f != 0 { None } else { Some(Self(bits as u8)) }
+    }
+
+    pub const fn bits(self) -> u8 { self.0 }
+    pub const fn empty() -> Self { Self(0) }
+    pub const fn contains(self, other: Self) -> bool { self.0 & other.0 == other.0 }
+    pub const fn is_subset_of(self, other: Self) -> bool { other.contains(self) }
+}
+
+impl core::ops::BitOr for Rights {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FramebufferInfo {
+    pub width: u64,
+    pub height: u64,
+    pub stride: u64,
+    pub bpp: u64,
+    pub format: u64,
+    pub byte_len: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Object {
+    Console,
+    Endpoint(usize),
+    IoPort { base: u16, len: u16 },
+    Irq(u8),
+    Framebuffer,
+    Dma { max_pages: u16 },
+    Memory { max_pages: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub struct Capability {
+    pub object: Object,
+    pub rights: Rights,
+    pub badge: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Console,
+    Endpoint,
+    IoPort,
+    Irq,
+    Framebuffer,
+    Dma,
+    Memory,
+}
+
+#[derive(Clone, Copy)]
+pub enum CapError {
+    BadHandle,
+    Denied,
+    Full,
+    Empty,
+    Fault,
+    TooBig,
+}
+
+impl CapError {
+    pub const fn code(self) -> u64 {
+        (match self {
+            Self::BadHandle => -9,
+            Self::Denied => -1,
+            Self::Full => -24,
+            Self::Empty => -11,
+            Self::Fault => -14,
+            Self::TooBig => -7,
+        }) as u64
+    }
+
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::BadHandle => "bad handle",
+            Self::Denied => "permission denied",
+            Self::Full => "full",
+            Self::Empty => "empty",
+            Self::Fault => "bad pointer",
+            Self::TooBig => "too large",
+        }
+    }
+}
+
+pub struct CapTable {
+    slots: [Option<Capability>; 16],
+}
+
+impl CapTable {
+    pub const fn new() -> Self { Self { slots: [None; 16] } }
+
+    pub fn insert(&mut self, value: Capability) -> Option<u32> {
+        let index = self.slots.iter().position(Option::is_none)?;
+        self.slots[index] = Some(value);
+        Some(index as u32)
+    }
+
+    pub fn get(&self, handle: u32) -> Result<Capability, CapError> {
+        self.slots.get(handle as usize).copied().flatten().ok_or(CapError::BadHandle)
+    }
+
+    pub fn remove(&mut self, handle: u32) -> Result<Capability, CapError> {
+        self.slots.get_mut(handle as usize).and_then(Option::take).ok_or(CapError::BadHandle)
+    }
+}
+
+pub fn check(table: &CapTable, handle: u32, kind: ObjectKind, rights: Rights)
+    -> Result<Capability, CapError>
+{
+    let cap = table.get(handle)?;
+    let valid = matches!((kind, cap.object),
+        (ObjectKind::Console, Object::Console)
+        | (ObjectKind::Endpoint, Object::Endpoint(_))
+        | (ObjectKind::IoPort, Object::IoPort { .. })
+        | (ObjectKind::Irq, Object::Irq(_))
+        | (ObjectKind::Framebuffer, Object::Framebuffer)
+        | (ObjectKind::Dma, Object::Dma { .. })
+        | (ObjectKind::Memory, Object::Memory { .. })
+    );
+    if !valid || !cap.rights.contains(rights) { Err(CapError::Denied) } else { Ok(cap) }
+}
+
+pub const fn handle(raw: u64) -> u32 {
+    if raw > u32::MAX as u64 { u32::MAX } else { raw as u32 }
+}
+```
+FILE: kernel/src/syscall.rs
+```
+use crate::{
+    cap::{self, CapError, Object, ObjectKind, Rights},
+    process::{Personality, USER_BASE, USER_END},
+    scheduler, trap::TrapFrame,
+};
+
+fn fail(frame: &mut TrapFrame, pid: usize, name: &str, error: CapError) {
+    if !matches!(error, CapError::Empty) && !scheduler::current_is_quiet() {
+        crate::println!("[CAP] pid {}: {} denied: {}", pid, name, error.reason());
+    }
+    frame.rax = error.code();
+}
+
+pub fn handle(frame: &mut TrapFrame) -> bool {
+    let pid = scheduler::current_pid();
+    match frame.rax {
+        0 => {
+            let cap = scheduler::with_current(|p| {
+                cap::check(&p.caps, cap::handle(frame.rdi), ObjectKind::Console, Rights::WRITE)
+            });
+            match cap {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => { fail(frame, pid, "write", e); return false; }
+                None => { fail(frame, pid, "write", CapError::BadHandle); return false; }
+            }
+            let len = frame.rdx as usize;
+            if len > 256 || !validate(frame.rsi, len, false) {
+                fail(frame, pid, "write", if len > 256 { CapError::TooBig } else { CapError::Fault });
+                return false;
+            }
+            let mut data = [0u8; 256];
+            // SAFETY: The bounded source range was validated in the current process.
+            unsafe { core::ptr::copy_nonoverlapping(frame.rsi as *const u8, data.as_mut_ptr(), len) };
+            if let Ok(text) = core::str::from_utf8(&data[..len]) {
+                crate::serial::_print(core::format_args!("[pid {}] {}", pid, text));
+            }
+            frame.rax = len as u64;
+            false
+        }
+        1 => { frame.rax = 0; true }
+        2 => { scheduler::kill_current(); true }
+        3 => { frame.rax = pid as u64; false }
+        4 => send(frame, pid),
+        5 => recv(frame, pid),
+        6 => {
+            let result = scheduler::with_current_mut(|p| p.caps.remove(cap::handle(frame.rdi)));
+            match result {
+                Some(Ok(_)) => frame.rax = 0,
+                Some(Err(e)) => fail(frame, pid, "cap_drop", e),
+                None => fail(frame, pid, "cap_drop", CapError::BadHandle),
+            }
+            false
+        }
+        7 => {
+            let result = scheduler::with_current_mut(|p| {
+                let source = p.caps.get(cap::handle(frame.rdi))?;
+                let rights = Rights::from_bits(frame.rsi).ok_or(CapError::Denied)?;
+                if !rights.is_subset_of(source.rights) { return Err(CapError::Denied); }
+                p.caps.insert(cap::Capability {
+                    object: source.object, rights, badge: source.badge,
+                }).ok_or(CapError::Full)
+            });
+            match result {
+                Some(Ok(v)) => frame.rax = v as u64,
+                Some(Err(e)) => fail(frame, pid, "cap_derive", e),
+                None => fail(frame, pid, "cap_derive", CapError::BadHandle),
+            }
+            false
+        }
+        8 => port_in(frame, pid),
+        9 => port_out(frame, pid),
+        10 => irq_wait(frame, pid),
+        11 => fb_info(frame, pid),
+        12 => fb_map(frame, pid),
+        13 => port_in16(frame, pid),
+        14 => port_out16(frame, pid),
+        15 => port_in32(frame, pid),
+        16 => port_out32(frame, pid),
+        17 => dma_map(frame, pid),
+        18 => cap_info(frame, pid),
+        19 => mem_map(frame, pid),
+        _ => { frame.rax = (-38i64) as u64; false }
+    }
+}
+
+fn send(frame: &mut TrapFrame, pid: usize) -> bool {
+    let len = frame.rdx as usize;
+    if len > crate::ipc::MAX_MESSAGE || !validate(frame.rsi, len, false) {
+        fail(frame, pid, "send", if len > crate::ipc::MAX_MESSAGE { CapError::TooBig } else { CapError::Fault });
+        return false;
+    }
+    let checked = scheduler::with_current(|p| {
+        let endpoint = cap::check(&p.caps, cap::handle(frame.rdi), ObjectKind::Endpoint, Rights::SEND)?;
+        let grant = if frame.r10 == u64::MAX { None } else {
+            if !endpoint.rights.contains(Rights::GRANT) { return Err(CapError::Denied); }
+            Some(p.caps.get(cap::handle(frame.r10))?)
+        };
+        Ok((endpoint, grant))
+    });
+    let (endpoint, grant) = match checked {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => { fail(frame, pid, "send", e); return false; }
+        None => { fail(frame, pid, "send", CapError::BadHandle); return false; }
+    };
+    let Object::Endpoint(id) = endpoint.object else { fail(frame, pid, "send", CapError::Denied); return false };
+    let mut data = [0u8; crate::ipc::MAX_MESSAGE];
+    // SAFETY: The bounded source range passed user-page validation.
+    unsafe { core::ptr::copy_nonoverlapping(frame.rsi as *const u8, data.as_mut_ptr(), len) };
+    match crate::ipc::send(id, &data[..len], grant, endpoint.badge) {
+        Ok(()) => frame.rax = 0,
+        Err(e) => fail(frame, pid, "send", e),
+    }
+    false
+}
+
+fn recv(frame: &mut TrapFrame, pid: usize) -> bool {
+    let cap = scheduler::with_current(|p| {
+        cap::check(&p.caps, cap::handle(frame.rdi), ObjectKind::Endpoint, Rights::RECV)
+    });
+    let cap = match cap {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => { fail(frame, pid, "recv", e); return false; }
+        None => { fail(frame, pid, "recv", CapError::BadHandle); return false; }
+    };
+    let Object::Endpoint(id) = cap.object else { fail(frame, pid, "recv", CapError::Denied); return false };
+    let len = frame.rdx as usize;
+    if len > crate::ipc::MAX_MESSAGE || !validate(frame.rsi, len, true) {
+        fail(frame, pid, "recv", if len > crate::ipc::MAX_MESSAGE { CapError::TooBig } else { CapError::Fault });
+        return false;
+    }
+    let mut message = match crate::ipc::recv(id) {
+        Ok(v) => v,
+        Err(e) => { fail(frame, pid, "recv", e); return false; }
+    };
+    let received = match message.cap.take() {
+        Some(c) => match scheduler::with_current_mut(|p| p.caps.insert(c)) {
+            Some(Some(v)) => v as u64,
+            _ => { fail(frame, pid, "recv", CapError::Full); return false; }
+        },
+        None => u64::MAX,
+    };
+    let count = core::cmp::min(len, message.len);
+    // SAFETY: The destination range was validated writable.
+    unsafe { core::ptr::copy_nonoverlapping(message.data.as_ptr(), frame.rsi as *mut u8, count) };
+    frame.rax = count as u64;
+    frame.rdx = received;
+    frame.r10 = message.badge;
+    false
+}
+
+fn port_range(base: u16, len: u16, port: u16, width: u32) -> bool {
+    let start = port as u32;
+    let end = start.checked_add(width).unwrap_or(u32::MAX);
+    let cap_start = base as u32;
+    let cap_end = cap_start.checked_add(len as u32).unwrap_or(u32::MAX);
+    start >= cap_start && end <= cap_end
+}
+
+fn port_cap(frame: &mut TrapFrame, pid: usize, rights: Rights, name: &str) -> Option<(u16, u16, u16)> {
+    let cap = scheduler::with_current(|p| cap::check(
+        &p.caps, cap::handle(frame.rdi), ObjectKind::IoPort, rights,
+    ));
+    let cap = match cap {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => { fail(frame, pid, name, e); return None; }
+        None => { fail(frame, pid, name, CapError::BadHandle); return None; }
+    };
+    let Object::IoPort { base, len } = cap.object else {
+        fail(frame, pid, name, CapError::Denied);
+        return None;
+    };
+    let Ok(port) = u16::try_from(frame.rsi) else {
+        fail(frame, pid, "port", CapError::Denied);
+        return None;
+    };
+    Some((base, len, port))
+}
+
+fn port_in(frame: &mut TrapFrame, pid: usize) -> bool {
+    let Some((base, len, port)) = port_cap(frame, pid, Rights::IN, "port_in") else { return false };
+    if !port_range(base, len, port, 1) { frame.rax = CapError::Denied.code(); return false; }
+    let value: u8;
+    // SAFETY: The capability and range check authorize this port read.
+    unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags)) }
+    frame.rax = value as u64;
+    false
+}
+
+fn port_out(frame: &mut TrapFrame, pid: usize) -> bool {
+    let Some((base, len, port)) = port_cap(frame, pid, Rights::OUT, "port_out") else { return false };
+    if !port_range(base, len, port, 1) { frame.rax = CapError::Denied.code(); return false; }
+    // SAFETY: The capability and range check authorize this port write.
+    unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") frame.rdx as u8, options(nomem, nostack, preserves_flags)) }
+    frame.rax = 0;
+    false
+}
+
+fn port_in16(frame: &mut TrapFrame, pid: usize) -> bool {
+    let Some((base, len, port)) = port_cap(frame, pid, Rights::IN, "port_in16") else { return false };
+    if !port_range(base, len, port, 2) { frame.rax = CapError::Denied.code(); return false; }
+    let value: u16;
+    // SAFETY: Both port bytes are covered by the checked IoPort capability.
+    unsafe { core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags)) }
+    frame.rax = value as u64;
+    false
+}
+
+fn port_out16(frame: &mut TrapFrame, pid: usize) -> bool {
+    let Some((base, len, port)) = port_cap(frame, pid, Rights::OUT, "port_out16") else { return false };
+    if !port_range(base, len, port, 2) { frame.rax = CapError::Denied.code(); return false; }
+    // SAFETY: Both port bytes are covered by the checked IoPort capability.
+    unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") frame.rdx as u16, options(nomem, nostack, preserves_flags)) }
+    frame.rax = 0;
+    false
+}
+
+fn port_in32(frame: &mut TrapFrame, pid: usize) -> bool {
+    let Some((base, len, port)) = port_cap(frame, pid, Rights::IN, "port_in32") else { return false };
+    if !port_range(base, len, port, 4) { frame.rax = CapError::Denied.code(); return false; }
+    let value: u32;
+    // SAFETY: All four port bytes are covered by the checked IoPort capability.
+    unsafe { core::arch::asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags)) }
+    frame.rax = value as u64;
+    false
+}
+
+fn port_out32(frame: &mut TrapFrame, pid: usize) -> bool {
+    let Some((base, len, port)) = port_cap(frame, pid, Rights::OUT, "port_out32") else { return false };
+    if !port_range(base, len, port, 4) { frame.rax = CapError::Denied.code(); return false; }
+    // SAFETY: All four port bytes are covered by the checked IoPort capability.
+    unsafe { core::arch::asm!("out dx, eax", in("dx") port, in("eax") frame.rdx as u32, options(nomem, nostack, preserves_flags)) }
+    frame.rax = 0;
+    false
+}
+
+fn irq_wait(frame: &mut TrapFrame, pid: usize) -> bool {
+    let found = scheduler::with_current(|p| {
+        cap::check(&p.caps, cap::handle(frame.rdi), ObjectKind::Irq, Rights::RECV)
+    });
+    match found {
+        Some(Ok(cap::Capability { object: Object::Irq(n), .. }))
+            if crate::interrupts::supports_irq(n) =>
+        {
+            frame.rax = if crate::interrupts::take_irq(n) { 0 } else { CapError::Empty.code() };
+        }
+        Some(Ok(_)) => fail(frame, pid, "irq_wait", CapError::Denied),
+        Some(Err(e)) => fail(frame, pid, "irq_wait", e),
+        None => fail(frame, pid, "irq_wait", CapError::BadHandle),
+    }
+    false
+}
+
+fn fb_info(frame: &mut TrapFrame, pid: usize) -> bool {
+    let cap = scheduler::with_current(|p| cap::check(&p.caps, cap::handle(frame.rdi), ObjectKind::Framebuffer, Rights::empty()));
+    if let Some(Err(e)) = cap { fail(frame,pid,"fb_info",e); return false; }
+    if cap.is_none() || !validate(frame.rsi, core::mem::size_of::<crate::cap::FramebufferInfo>(), true) {
+        fail(frame,pid,"fb_info",CapError::Fault); return false;
+    }
+    let info = match crate::fb::info() { Some(v) => v, None => { fail(frame,pid,"fb_info",CapError::Denied); return false; } };
+    // SAFETY: The entire destination is validated writable; the write permits unaligned pointers.
+    unsafe { (frame.rsi as *mut crate::cap::FramebufferInfo).write_unaligned(info) }
+    frame.rax = 0;
+    false
+}
+
+fn fb_map(frame: &mut TrapFrame, pid: usize) -> bool {
+    let cap = scheduler::with_current(|p| cap::check(&p.caps, cap::handle(frame.rdi), ObjectKind::Framebuffer, Rights::MAP));
+    match cap {
+        Some(Ok(_)) => {}
+        Some(Err(e)) => { fail(frame,pid,"fb_map",e); return false; }
+        None => { fail(frame,pid,"fb_map",CapError::BadHandle); return false; }
+    }
+    match crate::fb::map(pid, frame.rsi) { Ok(v) => frame.rax = v, Err(e) => fail(frame,pid,"fb_map",e) }
+    false
+}
+
+fn dma_map(frame: &mut TrapFrame, pid: usize) -> bool {
+    let checked = scheduler::with_current(|p| {
+        let cap = cap::check(&p.caps, cap::handle(frame.rdi), ObjectKind::Dma, Rights::MAP)?;
+        let Object::Dma { max_pages } = cap.object else { return Err(CapError::Denied) };
+        if p.dma_pages >= max_pages { return Err(CapError::Denied); }
+        Ok(())
+    });
+    match checked {
+        Some(Ok(())) => {}
+        Some(Err(e)) => { fail(frame, pid, "dma_map", e); return false; }
+        None => { fail(frame, pid, "dma_map", CapError::BadHandle); return false; }
+    }
+    match scheduler::with_current_mut(|p| p.map_dma_page(frame.rsi)) {
+        Some(Ok(phys)) => frame.rax = phys,
+        Some(Err(e)) => fail(frame, pid, "dma_map", e),
+        None => fail(frame, pid, "dma_map", CapError::BadHandle),
+    }
+    false
+}
+
+fn validate(ptr: u64, len: usize, writable: bool) -> bool {
+    let end = match ptr.checked_add(len as u64) { Some(v) => v, None => return false };
+    if len != 0 && (!(USER_BASE..USER_END).contains(&ptr) || end > USER_END) { return false; }
+    scheduler::with_current(|p| {
+        let required = if writable { x86_64::structures::paging::PageTableFlags::WRITABLE } else { x86_64::structures::paging::PageTableFlags::empty() };
+        let mut page = ptr & !0xfff;
+        while page < end {
+            if !p.user_page_has_flags(page, required) { return false; }
+            let Some(next) = page.checked_add(4096) else { return false };
+            page = next;
+        }
+        true
+    }).unwrap_or(false)
+}
+
+/// rax = kind (1 Console, 2 Endpoint, 3 IoPort, 4 Irq, 5 Framebuffer, 6 Dma, 7 Memory).
+/// rdx = detail (IoPort: base | len << 16; Irq: line; Dma/Memory: max_pages).
+/// r10 = rights bits.
+fn cap_info(frame: &mut TrapFrame, pid: usize) -> bool {
+    let found = scheduler::with_current(|p| p.caps.get(cap::handle(frame.rdi)));
+    let cap = match found { Some(Ok(c)) => c, Some(Err(e)) => { fail(frame, pid, "cap_info", e); return false; }, None => { fail(frame, pid, "cap_info", CapError::BadHandle); return false; } };
+    let (kind, detail) = match cap.object {
+        Object::Console => (1, 0),
+        Object::Endpoint(_) => (2, 0),
+        Object::IoPort { base, len } => (3, base as u64 | (len as u64) << 16),
+        Object::Irq(line) => (4, line as u64),
+        Object::Framebuffer => (5, 0),
+        Object::Dma { max_pages } => (6, max_pages as u64),
+        Object::Memory { max_pages } => (7, max_pages as u64),
+    };
+    frame.rax = kind;
+    frame.rdx = detail;
+    frame.r10 = cap.rights.bits() as u64;
+    false
+}
+
+fn mem_map(frame: &mut TrapFrame, pid: usize) -> bool {
+    let mapped = scheduler::with_current_mut(|p| {
+        if p.personality != Personality::Native { return Err(CapError::Denied); }
+        let cap = cap::check(&p.caps, cap::handle(frame.rdi), ObjectKind::Memory, Rights::MAP)?;
+        let Object::Memory { max_pages } = cap.object else { return Err(CapError::Denied) };
+        p.map_anon(frame.rsi, frame.rdx, max_pages)
+    });
+    match mapped {
+        Some(Ok(())) => frame.rax = 0,
+        Some(Err(e)) => fail(frame, pid, "mem_map", e),
+        None => fail(frame, pid, "mem_map", CapError::BadHandle),
+    }
+    false
+}
+```
+FILE: kernel/src/process.rs
+```
+use alloc::{boxed::Box, vec, vec::Vec};
+use x86_64::{
+    structures::paging::{
+        mapper::TranslateResult, FrameAllocator, Mapper, OffsetPageTable, Page, PageTable,
+        PageTableFlags, PhysFrame, Size4KiB, Translate,
+    },
+    VirtAddr,
+};
+
+use crate::{cap::{CapError, CapTable, Capability}, trap::TrapFrame};
+
+pub const USER_BASE: u64 = 0x4000_0000_0000;
+pub const USER_END: u64 = 0x4000_2000_0000;
+const USER_P4_INDEX: usize = 128;
+const PAGE_SIZE: usize = 4096;
+const STACK_PAGES: usize = 16;
+const KERNEL_STACK_SIZE: usize = 16 * 1024;
+const BRK_START: u64 = 0x4000_0800_0000;
+const MMAP_START: u64 = 0x4000_0c00_0000;
+const ANON_START: u64 = 0x4000_0800_0000;
+const ANON_END: u64 = 0x4000_1000_0000;
+const DMA_START: u64 = 0x4000_1800_0000;
+const DMA_END: u64 = 0x4000_1c00_0000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State { Ready, Running, Dead }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Personality { Native, Linux }
+
+pub struct Process {
+    pub pid: usize,
+    pub state: State,
+    pub quiet: bool,
+    pub personality: Personality,
+    pub fs_base: u64,
+    pub brk_start: u64,
+    pub brk_cur: u64,
+    pub mmap_next: u64,
+    pub dma_pages: u16,
+    pub mem_pages: u32,
+    pub cr3: PhysFrame<Size4KiB>,
+    kernel_stack: Box<[u8]>,
+    pub rsp: u64,
+    pub caps: CapTable,
+}
+
+impl Process {
+    pub fn new(
+        pid: usize,
+        elf: &[u8],
+        caps: &[Capability],
+        personality: Personality,
+        quiet: bool,
+    ) -> Option<Self> {
+        if elf.is_empty() || caps.len() > 16 { return None; }
+
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let p4_frame = {
+                let kernel_mapper = crate::memory::MAPPER.lock();
+                let kernel_p4 = kernel_mapper.as_ref()?.level_4_table();
+                if !kernel_p4[USER_P4_INDEX].is_unused() { return None; }
+                let p4_frame = crate::memory::FRAMES.lock().as_mut()?.allocate_frame()?;
+                let p4_ptr = (offset + p4_frame.start_address().as_u64()).as_mut_ptr::<PageTable>();
+                // SAFETY: The allocated frame is an unused page-table frame covered by the physical-memory mapping.
+                unsafe {
+                    p4_ptr.write(PageTable::new());
+                    let p4 = &mut *p4_ptr;
+                    for index in 0..512 { p4[index] = kernel_p4[index].clone(); }
+                }
+                p4_frame
+            };
+
+            let mut table = CapTable::new();
+            for capability in caps { table.insert(*capability)?; }
+
+            let mut kernel_stack = vec![0u8; KERNEL_STACK_SIZE].into_boxed_slice();
+            let top = (kernel_stack.as_mut_ptr() as usize + kernel_stack.len()) & !15;
+            let frame_ptr = (top - core::mem::size_of::<TrapFrame>()) as *mut TrapFrame;
+            let mut process = Self {
+                pid, state: State::Ready, quiet, personality, fs_base: 0,
+                brk_start: BRK_START, brk_cur: BRK_START, mmap_next: MMAP_START,
+                dma_pages: 0, mem_pages: 0, cr3: p4_frame, kernel_stack,
+                rsp: frame_ptr as u64, caps: table,
+            };
+
+            let entry = crate::elf::load(&mut process, elf)?;
+            let stack_base = USER_END - (STACK_PAGES * PAGE_SIZE) as u64;
+            for index in 0..STACK_PAGES {
+                if !process.map_user_page(
+                    stack_base + (index * PAGE_SIZE) as u64,
+                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE |
+                        PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+                ) { return None; }
+            }
+            let user_rsp = if personality == Personality::Linux {
+                process.build_linux_stack(stack_base)?
+            } else { USER_END };
+
+            // SAFETY: The trap frame lies within the owned aligned kernel stack.
+            unsafe {
+                frame_ptr.write(TrapFrame {
+                    r15:0,r14:0,r13:0,r12:0,r11:0,r10:0,r9:0,r8:0,
+                    rbp:0,rdi:0,rsi:0,rdx:0,rcx:0,rbx:0,rax:0,
+                    vector:0,error:0,rip:entry,
+                    cs:crate::gdt::user_code_selector().0 as u64,
+                    rflags:0x202,rsp:user_rsp,ss:crate::gdt::user_data_selector().0 as u64,
+                });
+            }
+            Some(process)
+        })
+    }
+
+    fn build_linux_stack(&mut self, stack_base: u64) -> Option<u64> {
+        let mut sp = USER_END;
+        let mut random = [0u8; 16];
+        if !random_bytes(&mut random) { return None; }
+        sp = sp.checked_sub(random.len() as u64)?;
+        let random_addr = sp;
+        if !self.copy_user_bytes(random_addr, &random) { return None; }
+        let name = b"linuxapp\0";
+        sp = sp.checked_sub(name.len() as u64)?;
+        let name_addr = sp;
+        if !self.copy_user_bytes(name_addr, name) { return None; }
+        let words = [1u64, name_addr, 0, 0, 6, PAGE_SIZE as u64, 25, random_addr, 0, 0];
+        // SAFETY: `words` is a live array of initialized u64 values.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(words.as_ptr() as *const u8, core::mem::size_of_val(&words))
+        };
+        let rsp = sp.checked_sub(bytes.len() as u64)? & !15;
+        if rsp < stack_base || !self.copy_user_bytes(rsp, bytes) { return None; }
+        Some(rsp)
+    }
+
+    pub fn map_user_page(&mut self, address: u64, flags: PageTableFlags) -> bool {
+        if address < USER_BASE || address >= USER_END || address & 0xfff != 0 { return false; }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let p4 = (offset + self.cr3.start_address().as_u64()).as_mut_ptr::<PageTable>();
+            let mut frames = crate::memory::FRAMES.lock();
+            let frames = match frames.as_mut() { Some(v) => v, None => return false };
+            let frame = match frames.allocate_frame() { Some(v) => v, None => return false };
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+            // SAFETY: The process owns its private page table and the allocated frame is direct-mapped.
+            let mut mapper = unsafe { OffsetPageTable::new(&mut *p4, offset) };
+            if mapper.translate_page(page).is_ok() { return false; }
+            // SAFETY: The page is unused and the frame is exclusively allocated.
+            unsafe { mapper.map_to(page, frame, flags, frames).is_ok() }
+        })
+    }
+
+    pub fn map_anon(&mut self, address: u64, pages: u64, max_pages: u32) -> Result<(), CapError> {
+        if self.personality != Personality::Native { return Err(CapError::Denied); }
+        let count = u32::try_from(pages).map_err(|_| CapError::Denied)?;
+        let total = self.mem_pages.checked_add(count).ok_or(CapError::Denied)?;
+        if total > max_pages { return Err(CapError::Denied); }
+        let bytes = pages.checked_mul(PAGE_SIZE as u64).ok_or(CapError::Fault)?;
+        let end = address.checked_add(bytes).ok_or(CapError::Fault)?;
+        if count == 0 || address & (PAGE_SIZE as u64 - 1) != 0
+            || address < ANON_START || end > ANON_END
+        {
+            return Err(CapError::Fault);
+        }
+
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let range = (address..end).step_by(PAGE_SIZE);
+            if !range.clone().all(|va| self.user_page_is_unmapped(va)) {
+                return Err(CapError::Fault);
+            }
+            // The frame allocator has no free operation. If it runs out mid-call,
+            // the mapped prefix remains installed and charged to this process.
+            for va in range {
+                let next = self.mem_pages.checked_add(1).ok_or(CapError::Denied)?;
+                self.map_zeroed_page(va)?;
+                self.mem_pages = next;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn map_dma_page(&mut self, address: u64) -> Result<u64, CapError> {
+        if !(DMA_START..DMA_END).contains(&address) { return Err(CapError::Fault); }
+        let next = self.dma_pages.checked_add(1).ok_or(CapError::Denied)?;
+        let phys = self.map_zeroed_page(address)?;
+        self.dma_pages = next;
+        // Without an IOMMU, a driver with DMA device access can still target other physical memory.
+        Ok(phys)
+    }
+
+    fn map_zeroed_page(&mut self, address: u64) -> Result<u64, CapError> {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            if !self.user_page_is_unmapped(address) { return Err(CapError::Fault); }
+            let offset = crate::memory::phys_offset();
+            let p4 = (offset + self.cr3.start_address().as_u64()).as_mut_ptr::<PageTable>();
+            let mut frames = crate::memory::FRAMES.lock();
+            let frames = frames.as_mut().ok_or(CapError::Denied)?;
+            let frame = frames.allocate_frame().ok_or(CapError::Denied)?;
+            let phys = frame.start_address().as_u64();
+            let ptr = (offset + phys).as_mut_ptr::<u8>();
+            // SAFETY: The newly allocated frame is exclusively owned and direct-mapped.
+            unsafe { core::ptr::write_bytes(ptr, 0, PAGE_SIZE); }
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+            // SAFETY: The process owns this page table and interrupts are disabled.
+            let mut mapper = unsafe { OffsetPageTable::new(&mut *p4, offset) };
+            // SAFETY: The destination is unmapped and the frame is newly and exclusively allocated.
+            unsafe {
+                mapper.map_to(
+                    page, frame,
+                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
+                        | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+                    frames,
+                ).map_err(|_| CapError::Denied)?.flush();
+            }
+            Ok(phys)
+        })
+    }
+
+    pub fn user_page_is_unmapped(&self, address: u64) -> bool {
+        if !(USER_BASE..USER_END).contains(&address) || address & 0xfff != 0 { return false; }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let p4 = (offset + self.cr3.start_address().as_u64()).as_mut_ptr::<PageTable>();
+            // SAFETY: The process owns this page table and interrupts are disabled.
+            let mapper = unsafe { OffsetPageTable::new(&mut *p4, offset) };
+            matches!(mapper.translate(VirtAddr::new(address)), TranslateResult::NotMapped)
+        })
+    }
+
+    pub fn map_user_physical_page(&mut self, address: u64, physical: u64, flags: PageTableFlags) -> bool {
+        if !self.user_page_is_unmapped(address) || physical & 0xfff != 0
+            || address < USER_BASE || address >= USER_END { return false; }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let p4 = (offset + self.cr3.start_address().as_u64()).as_mut_ptr::<PageTable>();
+            let mut frames = crate::memory::FRAMES.lock();
+            let frames = match frames.as_mut() { Some(v) => v, None => return false };
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+            let frame = PhysFrame::<Size4KiB>::containing_address(x86_64::PhysAddr::new(physical));
+            // SAFETY: This process owns its page table; the physical frame is reserved for framebuffer mapping.
+            let mut mapper = unsafe { OffsetPageTable::new(&mut *p4, offset) };
+            // SAFETY: The page is unmapped and the framebuffer frame is deliberately shared device memory.
+            unsafe { mapper.map_to(page, frame, flags, frames).is_ok() }
+        })
+    }
+
+    fn write_user(&mut self, address: u64, len: usize, bytes: Option<&[u8]>) -> bool {
+        let Some(end) = address.checked_add(len as u64) else { return false };
+        if len == 0 { return true; }
+        if address < USER_BASE || end > USER_END { return false; }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let p4 = (offset + self.cr3.start_address().as_u64()).as_mut_ptr::<PageTable>();
+            // SAFETY: The process owns this page table and interrupts are disabled.
+            let mapper = unsafe { OffsetPageTable::new(&mut *p4, offset) };
+            let mut done = 0usize;
+            while done < len {
+                let va = address + done as u64;
+                let chunk = core::cmp::min(len - done, (4096 - (va & 0xfff)) as usize);
+                let phys = match mapper.translate(VirtAddr::new(va)) {
+                    TranslateResult::Mapped { flags, .. }
+                        if flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) =>
+                    {
+                        match mapper.translate_addr(VirtAddr::new(va)) { Some(p) => p, None => return false }
+                    }
+                    _ => return false,
+                };
+                let dst = (offset + phys.as_u64()).as_mut_ptr::<u8>();
+                // SAFETY: The translated chunk stays within one mapped user page via the direct map.
+                unsafe {
+                    match bytes {
+                        Some(b) => core::ptr::copy_nonoverlapping(b[done..].as_ptr(), dst, chunk),
+                        None => core::ptr::write_bytes(dst, 0, chunk),
+                    }
+                }
+                done += chunk;
+            }
+            true
+        })
+    }
+
+    pub fn copy_user_bytes(&mut self, address: u64, bytes: &[u8]) -> bool {
+        self.write_user(address, bytes.len(), Some(bytes))
+    }
+
+    pub fn zero_user_bytes(&mut self, address: u64, len: usize) -> bool {
+        self.write_user(address, len, None)
+    }
+
+    pub fn user_page_has_flags(&self, address: u64, required: PageTableFlags) -> bool {
+        if !(USER_BASE..USER_END).contains(&address) { return false; }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let p4 = (offset + self.cr3.start_address().as_u64()).as_mut_ptr::<PageTable>();
+            // SAFETY: The process owns this page table and interrupts are disabled.
+            let mapper = unsafe { OffsetPageTable::new(&mut *p4, offset) };
+            matches!(mapper.translate(VirtAddr::new(address)),
+                TranslateResult::Mapped { flags, .. } if flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | required))
+        })
+    }
+
+    pub fn kernel_stack_top(&self) -> VirtAddr {
+        VirtAddr::new((self.kernel_stack.as_ptr() as u64 + self.kernel_stack.len() as u64) & !15)
+    }
+}
+
+fn random_bytes(out: &mut [u8]) -> bool {
+    // SAFETY: CPUID checks RDRAND support before executing the instruction.
+    let supported = unsafe {
+        let result = core::arch::x86_64::__cpuid(1);
+        result.ecx & (1 << 30) != 0
+    };
+    if !supported { return false; }
+    for chunk in out.chunks_mut(8) {
+        let mut value = 0u64;
+        let mut success: u8;
+        let mut tries = 0;
+        loop {
+            // SAFETY: RDRAND is executed only when the CPU feature was reported.
+            unsafe {
+                core::arch::asm!(
+                    "rdrand {value}", "setc {success}",
+                    value = out(reg) value, success = out(reg_byte) success,
+                    options(nomem, nostack)
+                );
+            }
+            if success != 0 { break; }
+            tries += 1;
+            if tries == 10 { return false; }
+        }
+        let bytes = value.to_ne_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    true
+}
+
+pub fn kernel_user_region_available() -> bool {
+    crate::memory::MAPPER.lock().as_ref().is_some_and(
+        |mapper| mapper.level_4_table()[USER_P4_INDEX].is_unused())
+}
+```
+FILE: kernel/src/main.rs
+```
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+extern crate alloc;
+
+mod cap;
+mod console;
+mod elf;
+mod elf_parse;
+mod fb;
+mod font;
+mod gdt;
+mod heap;
+mod interrupts;
+mod ipc;
+mod linux;
+mod memory;
+mod pci;
+mod pic;
+mod process;
+mod scheduler;
+mod secboot;
+mod serial;
+mod syscall;
+mod trap;
+
+use alloc::vec::Vec;
+use bootloader_api::{config::{BootloaderConfig, Mapping}, entry_point, BootInfo};
+use core::panic::PanicInfo;
+use x86_64::instructions::interrupts as cpu_interrupts;
+
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
+
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+macro_rules! program {
+    ($name:literal) => {
+        (
+            $name,
+            &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/user/x86_64-unknown-none/release/", $name))[..],
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/user/x86_64-unknown-none/release/", $name, ".sig")),
+        )
+    };
+}
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    cpu_interrupts::disable();
+    serial::init();
+    console::init(boot_info.framebuffer.take());
+    println!("[ OK ] Console initialized");
+    gdt::init();
+    println!("[ OK ] GDT + TSS loaded");
+    interrupts::init();
+    println!("[ OK ] IDT loaded");
+    let Some(offset) = boot_info.physical_memory_offset.into_option() else { halt_forever() };
+    let boot_info_ref: &'static BootInfo = boot_info;
+    memory::init(offset, &boot_info_ref.memory_regions);
+    pic::init();
+    println!("[ OK ] PIC + PIT initialized");
+    // SAFETY: EFER.NXE is enabled before creating user mappings with NX.
+    unsafe {
+        x86_64::registers::model_specific::Efer::update(|f| {
+            f.insert(x86_64::registers::model_specific::EferFlags::NO_EXECUTE_ENABLE)
+        });
+    }
+    if !heap::init() { fail("kernel heap") }
+    println!("[ OK ] NX enabled, kernel heap initialized");
+    linux::init_syscall_msrs();
+    scheduler::init();
+
+    use cap::{Capability, Object, Rights};
+    let compositor_ep = ipc::create_endpoint();
+    let shell_in_ep = ipc::create_endpoint();
+    let fs_ep = ipc::create_endpoint();
+    let shell_reply_ep = ipc::create_endpoint();
+    let app_reply_ep = ipc::create_endpoint();
+    let disk_ep = ipc::create_endpoint();
+    let disk_reply_ep = ipc::create_endpoint();
+    let send = |ep, badge| Capability { object: Object::Endpoint(ep), rights: Rights::SEND, badge };
+    let recv = |ep| Capability { object: Object::Endpoint(ep), rights: Rights::RECV, badge: 0 };
+    let io = |base, len| Capability {
+        object: Object::IoPort { base, len }, rights: Rights::IN | Rights::OUT, badge: 0,
+    };
+    let irq = |line| Capability { object: Object::Irq(line), rights: Rights::RECV, badge: 0 };
+    let map = |object| Capability { object, rights: Rights::MAP, badge: 0 };
+    let log = send(compositor_ep, 0);
+
+    println!("[ .. ] handing the screen to the user-mode compositor");
+    let Some((fb_phys, fb_info)) = console::release_screen() else { fail("screen handover") };
+    crate::fb::set(fb_phys, fb_info);
+
+    let compositor_caps = [
+        map(Object::Framebuffer), recv(compositor_ep), send(shell_in_ep, 0),
+        io(0x70, 2), map(Object::Memory { max_pages: 9000 }),
+    ];
+    let input_caps = [io(0x60, 1), io(0x64, 1), irq(1), irq(12), send(compositor_ep, 1)];
+    let disk_caps = [io(0x1f0, 8), io(0x3f6, 1), recv(disk_ep), send(disk_reply_ep, 0), log];
+    let fs_caps = [
+        recv(fs_ep), send(shell_reply_ep, 0), send(app_reply_ep, 0), log,
+        send(disk_ep, 0), recv(disk_reply_ep),
+    ];
+    let shell_caps = [recv(shell_in_ep), send(compositor_ep, 10), send(fs_ep, 1), recv(shell_reply_ep)];
+    let app_caps = [send(fs_ep, 2), recv(app_reply_ep), log];
+    let log_caps = [log];
+
+    let vmmdev = pci::find(0x80ee, 0xcafe);
+    let vboxmouse_caps = vmmdev.map(|dev| [
+        io(dev.io_base, 4),
+        map(Object::Dma { max_pages: 1 }),
+        send(compositor_ep, 1),
+    ]);
+
+    let mut verified = 0usize;
+    let mut refused = 0usize;
+    for ((name, elf, sig), caps, required) in [
+        (program!("compositor"), &compositor_caps[..], true),
+        (program!("input"), &input_caps[..], true),
+        (program!("disk"), &disk_caps[..], true),
+        (program!("fs"), &fs_caps[..], true),
+        (program!("shell"), &shell_caps[..], true),
+        (program!("app"), &app_caps[..], false),
+    ] {
+        let signature: &[u8; 64] = sig.try_into().unwrap_or_else(|_| fail("invalid embedded signature"));
+        if !secboot::verify(name, elf, signature) {
+            refused += 1;
+            if required { fail(name); }
+            println!("[FAIL] {} refused", name);
+            continue;
+        }
+        if !scheduler::spawn(elf, caps, process::Personality::Native) { fail(name); }
+        verified += 1;
+        println!("[ OK ] spawned {}", name);
+
+        if name == "input" {
+            if let Some(caps) = &vboxmouse_caps {
+                let (name, elf, sig) = program!("vboxmouse");
+                let signature: &[u8; 64] = sig.try_into().unwrap_or_else(|_| fail("invalid embedded signature"));
+                if !secboot::verify(name, elf, signature) { fail(name); }
+                if !scheduler::spawn(elf, caps, process::Personality::Native) { fail(name); }
+                verified += 1;
+                println!("[ OK ] spawned {}", name);
+            }
+        }
+    }
+
+    let (linux_name, linuxapp, linux_sig) = program!("linuxapp");
+    let linux_signature: &[u8; 64] = linux_sig.try_into().unwrap_or_else(|_| fail("invalid embedded signature"));
+    if !secboot::verify(linux_name, linuxapp, linux_signature) { fail(linux_name); }
+    if !scheduler::spawn(linuxapp, &log_caps, process::Personality::Linux) { fail(linux_name); }
+    verified += 1;
+    println!("[ OK ] spawned {}", linux_name);
+
+    let (hello_name, hello, hello_sig) = program!("hello");
+    let hello_signature: &[u8; 64] = hello_sig.try_into().unwrap_or_else(|_| fail("invalid embedded signature"));
+    let mut tampered = Vec::from(&hello[..]);
+    if !tampered.is_empty() { let mid = tampered.len() / 2; tampered[mid] ^= 1; }
+    if secboot::verify("hello (tampered)", &tampered, hello_signature) {
+        if !scheduler::spawn(&tampered, &log_caps, process::Personality::Native) { fail("hello (tampered)") }
+        verified += 1;
+    } else {
+        refused += 1;
+        println!("[FAIL] hello (tampered) refused");
+    }
+    if !secboot::verify(hello_name, hello, hello_signature) {
+        refused += 1;
+        println!("[FAIL] hello refused");
+    } else {
+        if !scheduler::spawn(hello, &log_caps, process::Personality::Native) { fail(hello_name) }
+        verified += 1;
+        println!("[ OK ] spawned {}", hello_name);
+    }
+
+    let (sysfuzz_name, sysfuzz, sysfuzz_sig) = program!("sysfuzz");
+    let sysfuzz_signature: &[u8; 64] = sysfuzz_sig.try_into().unwrap_or_else(|_| fail("invalid embedded signature"));
+    if !secboot::verify(sysfuzz_name, sysfuzz, sysfuzz_signature) { fail(sysfuzz_name); }
+    if !scheduler::spawn_quiet(sysfuzz, &log_caps) { fail(sysfuzz_name); }
+    verified += 1;
+    println!("[ OK ] spawned {}", sysfuzz_name);
+
+    if let Some(base) = pci::find_e1000() {
+        let net_caps = [io(base, 8), map(Object::Dma { max_pages: 64 }), log];
+        let (name, elf, sig) = program!("net");
+        let signature: &[u8; 64] = sig.try_into().unwrap_or_else(|_| fail("invalid embedded signature"));
+        if !secboot::verify(name, elf, signature) { fail(name); }
+        if !scheduler::spawn(elf, &net_caps, process::Personality::Native) { fail(name); }
+        verified += 1;
+        println!("[ OK ] spawned {}", name);
+    }
+
+    println!("[ OK ] user-space drivers started");
+    println!("[SECBOOT] chain: kernel -> {} programs verified, {} refused", verified, refused);
+    cpu_interrupts::enable();
+    loop { x86_64::instructions::hlt(); }
+}
+
+fn fail(what: &str) -> ! { println!("[FAIL] {}", what); halt_forever() }
+fn halt_forever() -> ! { cpu_interrupts::disable(); loop { x86_64::instructions::hlt(); } }
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    cpu_interrupts::disable();
+    serial_println!("SecureOS panic: {}", info);
+    halt_forever()
+}
+```
+FILE: user/src/lib.rs
+```
+#![no_std]
+
+use core::arch::asm;
+
+pub mod font;
+
+const SYS_WRITE: u64 = 0;
+const SYS_YIELD: u64 = 1;
+const SYS_EXIT: u64 = 2;
+const SYS_GETPID: u64 = 3;
+const SYS_SEND: u64 = 4;
+const SYS_RECV: u64 = 5;
+const SYS_CAP_DROP: u64 = 6;
+const SYS_CAP_DERIVE: u64 = 7;
+const SYS_PORT_IN: u64 = 8;
+const SYS_PORT_OUT: u64 = 9;
+const SYS_IRQ_WAIT: u64 = 10;
+const SYS_FB_INFO: u64 = 11;
+const SYS_FB_MAP: u64 = 12;
+const SYS_PORT_IN16: u64 = 13;
+const SYS_PORT_OUT16: u64 = 14;
+const SYS_PORT_IN32: u64 = 15;
+const SYS_PORT_OUT32: u64 = 16;
+const SYS_DMA_MAP: u64 = 17;
+const SYS_CAP_INFO: u64 = 18;
+const SYS_MEM_MAP: u64 = 19;
+
+#[inline(always)]
+fn syscall0(number: u64) -> (u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    // SAFETY: Calls using this helper return in rax/rdx and preserve other registers.
+    unsafe {
+        asm!("int 0x80", in("rax") number, lateout("rax") rax, lateout("rdx") rdx, options(nostack));
+    }
+    (rax, rdx)
+}
+
+#[inline(always)]
+fn syscall3(number: u64, a: u64, b: u64, c: u64) -> (u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    // SAFETY: The ABI uses rax/rdi/rsi/rdx as inputs and may return in rax/rdx/r10.
+    unsafe {
+        asm!("int 0x80", in("rax") number, in("rdi") a, in("rsi") b, in("rdx") c,
+            lateout("rax") rax, lateout("rdx") rdx, lateout("r10") _, options(nostack));
+    }
+    (rax, rdx)
+}
+
+#[inline(always)]
+fn syscall4(number: u64, a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    // SAFETY: The ABI specifies rax/rdi/rsi/rdx/r10 as inputs and rax/rdx as outputs for these calls.
+    unsafe {
+        asm!("int 0x80", in("rax") number, in("rdi") a, in("rsi") b, in("rdx") c,
+            in("r10") d, lateout("rax") rax, lateout("rdx") rdx, options(nostack));
+    }
+    (rax, rdx)
+}
+
+#[inline(always)]
+fn syscall_recv(number: u64, cap: u64, ptr: u64, len: u64) -> (u64, u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    let r10: u64;
+    // SAFETY: The recv ABI uses rdi/rsi/rdx as inputs and returns rax/rdx/r10.
+    unsafe {
+        asm!("int 0x80", in("rax") number, in("rdi") cap, in("rsi") ptr, in("rdx") len,
+            inout("r10") 0u64 => r10, lateout("rax") rax, lateout("rdx") rdx, options(nostack));
+    }
+    (rax, rdx, r10)
+}
+
+fn result(value: u64) -> Result<u64, i64> {
+    if (value as i64) < 0 { Err(value as i64) } else { Ok(value) }
+}
+
+pub fn print(cap: u64, text: &str) -> Result<u64, i64> {
+    let mut sent = 0;
+    for chunk in text.as_bytes().chunks(64) { sent += send_bytes(cap, chunk)?; }
+    Ok(sent)
+}
+
+pub fn yield_now() -> Result<u64, i64> { result(syscall0(SYS_YIELD).0) }
+
+pub fn exit(code: u64) -> ! {
+    let _ = syscall3(SYS_EXIT, code, 0, 0);
+    loop { core::hint::spin_loop(); }
+}
+
+pub fn send_bytes(cap: u64, data: &[u8]) -> Result<u64, i64> {
+    result(syscall4(SYS_SEND, cap, data.as_ptr() as u64, data.len() as u64, u64::MAX).0)
+}
+
+pub fn send(cap: u64, data: &[u8], grant: Option<u64>) -> Result<u64, i64> {
+    result(syscall4(SYS_SEND, cap, data.as_ptr() as u64, data.len() as u64, grant.unwrap_or(u64::MAX)).0)
+}
+
+pub struct Recv { pub len: usize, pub cap: Option<u64>, pub badge: u64 }
+
+pub fn recv(cap: u64, buffer: &mut [u8]) -> Result<Recv, i64> {
+    let (count, received_cap, badge) = syscall_recv(SYS_RECV, cap, buffer.as_mut_ptr() as u64, buffer.len() as u64);
+    if (count as i64) < 0 { Err(count as i64) } else {
+        Ok(Recv { len: count as usize, cap: if received_cap == u64::MAX { None } else { Some(received_cap) }, badge })
+    }
+}
+
+pub fn recv_blocking(cap: u64, buffer: &mut [u8]) -> Recv {
+    loop {
+        match recv(cap, buffer) {
+            Ok(message) => return message,
+            Err(_) => { let _ = yield_now(); }
+        }
+    }
+}
+
+pub fn cap_drop(cap: u64) -> Result<u64, i64> { result(syscall3(SYS_CAP_DROP, cap, 0, 0).0) }
+pub fn cap_derive(cap: u64, rights: u64) -> Result<u64, i64> { result(syscall3(SYS_CAP_DERIVE, cap, rights, 0).0) }
+pub fn port_in(cap: u64, port: u64) -> Result<u64, i64> { result(syscall3(SYS_PORT_IN, cap, port, 0).0) }
+pub fn port_out(cap: u64, port: u64, value: u64) -> Result<u64, i64> { result(syscall4(SYS_PORT_OUT, cap, port, value, 0).0) }
+pub fn port_in16(cap: u64, port: u64) -> Result<u64, i64> { result(syscall3(SYS_PORT_IN16, cap, port, 0).0) }
+pub fn port_out16(cap: u64, port: u64, value: u64) -> Result<u64, i64> { result(syscall4(SYS_PORT_OUT16, cap, port, value, 0).0) }
+pub fn port_in32(cap: u64, port: u64) -> Result<u64, i64> { result(syscall3(SYS_PORT_IN32, cap, port, 0).0) }
+pub fn port_out32(cap: u64, port: u64, value: u64) -> Result<u64, i64> { result(syscall4(SYS_PORT_OUT32, cap, port, value, 0).0) }
+pub fn dma_map(cap: u64, address: u64) -> Result<u64, i64> { result(syscall3(SYS_DMA_MAP, cap, address, 0).0) }
+
+/// Returns `(kind, detail)` for a caller-owned capability. Memory is kind 7;
+/// its detail is the page quota.
+pub fn cap_info(cap: u64) -> Result<(u64, u64), i64> {
+    let (kind, detail) = syscall3(SYS_CAP_INFO, cap, 0, 0);
+    result(kind).map(|k| (k, detail))
+}
+
+/// On success returns 0. If physical memory runs out, a mapped prefix may remain.
+pub fn mem_map(cap: u64, vaddr: u64, pages: u64) -> Result<u64, i64> {
+    result(syscall3(SYS_MEM_MAP, cap, vaddr, pages).0)
+}
+
+pub fn irq_wait(cap: u64) -> Result<u64, i64> { result(syscall3(SYS_IRQ_WAIT, cap, 0, 0).0) }
+
+pub fn rdrand64() -> Option<u64> {
+    // SAFETY: CPUID is available on x86-64 and the queried leaf is defined.
+    let features = unsafe { core::arch::x86_64::__cpuid(1) };
+    if features.ecx & (1 << 30) == 0 { return None; }
+    for _ in 0..10 {
+        let value: u64;
+        let success: u8;
+        // SAFETY: RDRAND is supported and reports a valid result via CF.
+        unsafe {
+            asm!("rdrand {}", "setc {}", out(reg) value, out(reg_byte) success, options(nomem, nostack));
+        }
+        if success != 0 { return Some(value); }
+    }
+    None
+}
+
+#[repr(C)]
+pub struct FbInfo { pub width: u64, pub height: u64, pub stride: u64, pub bpp: u64, pub format: u64, pub byte_len: u64 }
+
+pub fn fb_info(cap: u64, info: &mut FbInfo) -> Result<u64, i64> {
+    result(syscall3(SYS_FB_INFO, cap, info as *mut FbInfo as u64, 0).0)
+}
+pub fn fb_map(cap: u64, address: u64) -> Result<u64, i64> { result(syscall3(SYS_FB_MAP, cap, address, 0).0) }
+
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[no_mangle]
+        pub extern "C" fn _start() -> ! { $main(); $crate::exit(0) }
+        #[panic_handler]
+        fn panic(_info: &core::panic::PanicInfo<'_>) -> ! { $crate::exit(101) }
+    };
+}
+```

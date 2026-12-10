@@ -1,0 +1,1105 @@
+Phase 7b of SecureOS: PERSISTENT ENCRYPTED STORAGE. A user-mode ATA disk driver plus an encrypted, authenticated on-disk format in the fs server. Do not ask questions; return complete files.
+CRYPTO RULE: never implement crypto primitives yourself. In the `user` crate add ONLY: chacha20poly1305 = { version = "0.10", default-features = false }, pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }, sha2 = { version = "0.10", default-features = false }. Use AeadInPlace::encrypt_in_place_detached / decrypt_in_place_detached on fixed stack buffers (no alloc). Zeroize secrets manually (core::ptr::write_volatile loop) after use.
+
+KERNEL:
+1. IPC messages grow to 600 bytes max (ipc.rs + syscall.rs MAX_MESSAGE). Everything else unchanged.
+2. New syscalls 13 port_in16(cap, port) and 14 port_out16(cap, port, value): IoPort + IN/OUT; BOTH port and port+1 must be inside [base, base+len) (checked math). Kernel uses `in ax, dx` / `out dx, ax`.
+3. main.rs: new endpoints DISK, DISK_REPLY. Spawn order: display, kbd, disk, fs, shell, app (+ keep the hello tamper test). All signed via the existing program! / secboot path (add disk to the signed list).
+   disk caps: h0 IoPort{0x1F0,8} IN|OUT, h1 IoPort{0x3F6,1} IN|OUT, h2 DISK RECV, h3 DISK_REPLY SEND, h4 DISPLAY SEND.
+   fs caps (existing h0..h3 unchanged) + h4 DISK SEND, h5 DISK_REPLY RECV.
+
+USERLAND:
+4. lib.rs: port_in16/port_out16 wrappers; `pub fn rdrand64() -> Option<u64>` (cpuid leaf 1 ecx bit 30 check, up to 10 retries on CF=0).
+5. disk.rs (ATA PIO, primary master, polling, LBA28): request [op u8 'R'|'W'][lba u32 le][512 bytes if W]; reply [status 'O'|'E'][512 bytes if R]. Only LBAs < 2048 allowed (1 MiB data disk) else 'E'. Wait BSY clear / DRQ set with an iteration timeout (no infinite loops); on ERR or timeout reply 'E'. After write: CACHE FLUSH (0xE7). On start print "[disk] ATA driver ready\n" (or "[disk] no disk\n" if status reads 0xFF/0x00 and keep replying 'E').
+6. fs.rs on-disk format:
+   sector 0 header: magic b"SOSFS1\0\0", salt[16], keycheck_tag[16]. keycheck = AEAD over 16 zero bytes with nonce [0;12], AAD b"SOSFS1-keycheck"; only the tag is stored (ciphertext not needed... store ciphertext[16] too and compare).
+   sector 1+slot (16 slots): counter u64 le, ciphertext[76], tag[16]. Plain record = used u8, name_len u8, name[16], data_len u8, data[48], owner u64 le, mode u8 (=76 bytes). Nonce = slot u32 le || counter u64 le. AAD = b"SOSFS1" || slot u32 le (prevents swapping records between slots). Each write increments that slot's counter (kept in memory after mount).
+   Key = PBKDF2-HMAC-SHA256(passphrase, salt, 100_000 iterations, 32 bytes).
+   States: Locked (initial), Unlocked. While Locked every request except unlock gets 'E' "locked".
+   New op b'U' unlock: request [b'U', 0, passphrase bytes(1..=32)]; ONLY badge 1 may unlock (others -> denied + log).
+     - If sector 0 has no magic: format: salt from rdrand64 (if unavailable reply E "no rng" and stay locked), derive key, write header, write the 3 initial files (readme.txt, secret.txt, motd.txt as in phase 6) encrypted, other slots as encrypted empty records. Reply O "new encrypted disk created".
+     - Else: derive key, verify keycheck; wrong -> E "wrong passphrase"; after 3 wrong attempts reply E "locked out" to every further unlock until reboot. Correct -> decrypt all 16 slots; a slot whose tag fails is treated as empty and logged to display "[fs] TAMPER DETECTED in slot N\n"; reply O "unlocked: K files".
+     - Zeroize the passphrase buffer and intermediate key material that is no longer needed (keep only the derived key).
+   W and D persist the slot immediately (encrypt + disk write + wait reply); if the disk write fails reply E "io error" and keep memory consistent with disk (apply the change only after a successful write).
+7. shell.rs: before the prompt: print "disk passphrase: ", read a line echoing '*' for each char (backspace supported), send unlock, print the reply text; repeat on error until "locked out" (then print "storage locked; shell continues without files"). Zeroize the passphrase line buffer after sending. Add command `lock`? no. Keep all other commands.
+8. app.rs: if any fs reply is "locked", yield and retry the same request until it is not locked.
+
+Return: kernel/src/ipc.rs, syscall.rs, main.rs; user/Cargo.toml, user/src/lib.rs, user/src/bin/disk.rs, fs.rs, shell.rs, app.rs.
+
+Current files:
+FILE: kernel/src/ipc.rs
+```
+use alloc::{collections::VecDeque, vec::Vec};
+use spin::Mutex;
+
+use crate::cap::{CapError, Capability};
+
+const QUEUE_CAPACITY: usize = 8;
+
+pub struct Message {
+    pub data: [u8; 64],
+    pub len: usize,
+    pub cap: Option<Capability>,
+    pub badge: u64,
+}
+
+pub struct Endpoint {
+    queue: VecDeque<Message>,
+}
+
+static ENDPOINTS: Mutex<Vec<Endpoint>> = Mutex::new(Vec::new());
+
+pub fn create_endpoint() -> usize {
+    let mut endpoints = ENDPOINTS.lock();
+    let id = endpoints.len();
+    endpoints.push(Endpoint {
+        queue: VecDeque::new(),
+    });
+    id
+}
+
+pub fn send(
+    endpoint: usize,
+    data: &[u8],
+    cap: Option<Capability>,
+    badge: u64,
+) -> Result<(), CapError> {
+    let mut endpoints = ENDPOINTS.lock();
+    let endpoint = endpoints.get_mut(endpoint).ok_or(CapError::BadHandle)?;
+    if endpoint.queue.len() >= QUEUE_CAPACITY {
+        return Err(CapError::Full);
+    }
+    let mut message = Message {
+        data: [0; 64],
+        len: data.len(),
+        cap,
+        badge,
+    };
+    message.data[..data.len()].copy_from_slice(data);
+    endpoint.queue.push_back(message);
+    Ok(())
+}
+
+pub fn recv(endpoint: usize) -> Result<Message, CapError> {
+    ENDPOINTS
+        .lock()
+        .get_mut(endpoint)
+        .ok_or(CapError::BadHandle)?
+        .queue
+        .pop_front()
+        .ok_or(CapError::Empty)
+}
+```
+FILE: kernel/src/syscall.rs
+```
+use core::sync::atomic::Ordering;
+use crate::{
+    cap::{self, CapError, Object, ObjectKind, Rights},
+    process::{USER_BASE, USER_END},
+    scheduler, trap::TrapFrame,
+};
+
+fn fail(frame: &mut TrapFrame, pid: usize, name: &str, error: CapError) {
+    if !matches!(error, CapError::Empty) {
+        crate::println!("[CAP] pid {}: {} denied: {}", pid, name, error.reason());
+    }
+    frame.rax = error.code();
+}
+
+pub fn handle(frame: &mut TrapFrame) -> bool {
+    let pid = scheduler::current_pid();
+    match frame.rax {
+        0 => {
+            let cap = scheduler::with_current(|p| cap::check(&p.caps, cap::handle(frame.rdi), ObjectKind::Console, Rights::WRITE));
+            match cap {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => { fail(frame,pid,"write",e); return false; }
+                None => { fail(frame,pid,"write",CapError::BadHandle); return false; }
+            }
+            let len = frame.rdx as usize;
+            if len > 256 || !validate(frame.rsi, len, false) {
+                fail(frame,pid,"write",if len > 256 { CapError::TooBig } else { CapError::Fault });
+                return false;
+            }
+            let mut data = [0u8; 256];
+            // SAFETY: The bounded source range was validated in the current process.
+            unsafe { core::ptr::copy_nonoverlapping(frame.rsi as *const u8, data.as_mut_ptr(), len) };
+            if let Ok(text) = core::str::from_utf8(&data[..len]) {
+                crate::serial::_print(core::format_args!("[pid {}] {}", pid, text));
+            }
+            frame.rax = len as u64;
+            false
+        }
+        1 => { frame.rax = 0; true }
+        2 => { scheduler::kill_current(); true }
+        3 => { frame.rax = pid as u64; false }
+        4 => send(frame, pid),
+        5 => recv(frame, pid),
+        6 => {
+            let result = scheduler::with_current_mut(|p| p.caps.remove(cap::handle(frame.rdi)));
+            match result {
+                Some(Ok(_)) => frame.rax = 0,
+                Some(Err(e)) => fail(frame,pid,"cap_drop",e),
+                None => fail(frame,pid,"cap_drop",CapError::BadHandle),
+            }
+            false
+        }
+        7 => {
+            let result = scheduler::with_current_mut(|p| {
+                let source = p.caps.get(cap::handle(frame.rdi))?;
+                let rights = Rights::from_bits(frame.rsi).ok_or(CapError::Denied)?;
+                if !rights.is_subset_of(source.rights) { return Err(CapError::Denied); }
+                p.caps.insert(cap::Capability {
+                    object: source.object,
+                    rights,
+                    badge: source.badge,
+                }).ok_or(CapError::Full)
+            });
+            match result {
+                Some(Ok(v)) => frame.rax = v as u64,
+                Some(Err(e)) => fail(frame,pid,"cap_derive",e),
+                None => fail(frame,pid,"cap_derive",CapError::BadHandle),
+            }
+            false
+        }
+        8 => port_in(frame,pid),
+        9 => port_out(frame,pid),
+        10 => irq_wait(frame,pid),
+        11 => fb_info(frame,pid),
+        12 => fb_map(frame,pid),
+        _ => { frame.rax = (-38i64) as u64; false }
+    }
+}
+
+fn send(frame: &mut TrapFrame, pid: usize) -> bool {
+    let len = frame.rdx as usize;
+    if len > 64 || !validate(frame.rsi,len,false) {
+        fail(frame,pid,"send",if len > 64 { CapError::TooBig } else { CapError::Fault }); return false;
+    }
+    let checked = scheduler::with_current(|p| {
+        let endpoint = cap::check(&p.caps,cap::handle(frame.rdi),ObjectKind::Endpoint,Rights::SEND)?;
+        let grant = if frame.r10 == u64::MAX { None } else {
+            if !endpoint.rights.contains(Rights::GRANT) { return Err(CapError::Denied); }
+            Some(p.caps.get(cap::handle(frame.r10))?)
+        };
+        Ok((endpoint,grant))
+    });
+    let (endpoint,grant) = match checked {
+        Some(Ok(v)) => v, Some(Err(e)) => { fail(frame,pid,"send",e); return false; },
+        None => { fail(frame,pid,"send",CapError::BadHandle); return false; }
+    };
+    let Object::Endpoint(id) = endpoint.object else { fail(frame,pid,"send",CapError::Denied); return false };
+    let mut data = [0u8;64];
+    // SAFETY: The bounded source range passed user-page validation.
+    unsafe { core::ptr::copy_nonoverlapping(frame.rsi as *const u8,data.as_mut_ptr(),len) };
+    match crate::ipc::send(id,&data[..len],grant,endpoint.badge) {
+        Ok(()) => frame.rax = 0,
+        Err(e) => fail(frame,pid,"send",e),
+    }
+    false
+}
+
+fn recv(frame: &mut TrapFrame, pid: usize) -> bool {
+    let cap = scheduler::with_current(|p| cap::check(&p.caps,cap::handle(frame.rdi),ObjectKind::Endpoint,Rights::RECV));
+    let cap = match cap { Some(Ok(v))=>v,Some(Err(e))=>{fail(frame,pid,"recv",e);return false},None=>{fail(frame,pid,"recv",CapError::BadHandle);return false} };
+    let Object::Endpoint(id) = cap.object else { fail(frame,pid,"recv",CapError::Denied);return false };
+    let len = frame.rdx as usize;
+    if len > 64 || !validate(frame.rsi,len,true) { fail(frame,pid,"recv",CapError::Fault);return false; }
+    let mut message = match crate::ipc::recv(id) { Ok(v)=>v,Err(e)=>{fail(frame,pid,"recv",e);return false} };
+    let received = match message.cap.take() {
+        Some(c) => match scheduler::with_current_mut(|p|p.caps.insert(c)) {
+            Some(Some(v))=>v as u64, _=>{fail(frame,pid,"recv",CapError::Full);return false}
+        },
+        None=>u64::MAX,
+    };
+    let count = core::cmp::min(len,message.len);
+    // SAFETY: The destination range was validated writable.
+    unsafe { core::ptr::copy_nonoverlapping(message.data.as_ptr(),frame.rsi as *mut u8,count) };
+    frame.rax=count as u64;
+    frame.rdx=received;
+    frame.r10=message.badge;
+    false
+}
+
+fn port_in(frame:&mut TrapFrame,pid:usize)->bool {
+    let cap=scheduler::with_current(|p|cap::check(&p.caps,cap::handle(frame.rdi),ObjectKind::IoPort,Rights::IN));
+    let cap=match cap{Some(Ok(v))=>v,Some(Err(e))=>{fail(frame,pid,"port_in",e);return false},None=>{fail(frame,pid,"port_in",CapError::BadHandle);return false}};
+    let Object::IoPort{base,len}=cap.object else{fail(frame,pid,"port_in",CapError::Denied);return false};
+    let port=frame.rsi as u16;
+    if !(port>=base && (port as u32)<base as u32+len as u32){fail(frame,pid,"port_in",CapError::Denied);return false}
+    let value:u8;
+    // SAFETY: The capability and range check authorize this port read.
+    unsafe{core::arch::asm!("in al,dx",in("dx")port,out("al")value,options(nomem,nostack,preserves_flags))}
+    frame.rax=value as u64;false
+}
+
+fn port_out(frame:&mut TrapFrame,pid:usize)->bool {
+    let cap=scheduler::with_current(|p|cap::check(&p.caps,cap::handle(frame.rdi),ObjectKind::IoPort,Rights::OUT));
+    let cap=match cap{Some(Ok(v))=>v,Some(Err(e))=>{fail(frame,pid,"port_out",e);return false},None=>{fail(frame,pid,"port_out",CapError::BadHandle);return false}};
+    let Object::IoPort{base,len}=cap.object else{fail(frame,pid,"port_out",CapError::Denied);return false};
+    let port=frame.rsi as u16;
+    if !(port>=base && (port as u32)<base as u32+len as u32){fail(frame,pid,"port_out",CapError::Denied);return false}
+    // SAFETY: The capability and range check authorize this port write.
+    unsafe{core::arch::asm!("out dx,al",in("dx")port,in("al")frame.rdx as u8,options(nomem,nostack,preserves_flags))}
+    frame.rax=0;false
+}
+
+fn irq_wait(frame:&mut TrapFrame,pid:usize)->bool {
+    let cap=scheduler::with_current(|p|cap::check(&p.caps,cap::handle(frame.rdi),ObjectKind::Irq,Rights::RECV));
+    let cap=match cap{Some(Ok(v))=>v,Some(Err(e))=>{fail(frame,pid,"irq_wait",e);return false},None=>{fail(frame,pid,"irq_wait",CapError::BadHandle);return false}};
+    let Object::Irq(n)=cap.object else{fail(frame,pid,"irq_wait",CapError::Denied);return false};
+    if crate::interrupts::take_irq(n){frame.rax=0}else{frame.rax=CapError::Empty.code()} false
+}
+
+fn fb_info(frame:&mut TrapFrame,pid:usize)->bool {
+    let cap=scheduler::with_current(|p|cap::check(&p.caps,cap::handle(frame.rdi),ObjectKind::Framebuffer,Rights::empty()));
+    if let Some(Err(e))=cap{fail(frame,pid,"fb_info",e);return false}
+    if cap.is_none()||!validate(frame.rsi,core::mem::size_of::<crate::cap::FramebufferInfo>(),true){fail(frame,pid,"fb_info",CapError::Fault);return false}
+    let info=match crate::fb::info(){Some(v)=>v,None=>{fail(frame,pid,"fb_info",CapError::Denied);return false}};
+    // SAFETY: The destination pointer was validated writable and is aligned by
+    // the user ABI's typed structure contract.
+    unsafe{(frame.rsi as *mut crate::cap::FramebufferInfo).write(info)}
+    frame.rax=0;false
+}
+
+fn fb_map(frame:&mut TrapFrame,pid:usize)->bool {
+    let cap=scheduler::with_current(|p|cap::check(&p.caps,cap::handle(frame.rdi),ObjectKind::Framebuffer,Rights::MAP));
+    let cap=match cap{Some(Ok(v))=>v,Some(Err(e))=>{fail(frame,pid,"fb_map",e);return false},None=>{fail(frame,pid,"fb_map",CapError::BadHandle);return false}};
+    let _=cap;
+    match crate::fb::map(pid,frame.rsi){Ok(v)=>frame.rax=v,Err(e)=>fail(frame,pid,"fb_map",e)} false
+}
+
+fn validate(ptr:u64,len:usize,writable:bool)->bool {
+    let end=match ptr.checked_add(len as u64){Some(v)=>v,None=>return false};
+    if len!=0&&(!(USER_BASE..USER_END).contains(&ptr)||end>USER_END){return false}
+    scheduler::with_current(|p|{
+        let required=if writable{x86_64::structures::paging::PageTableFlags::WRITABLE}else{x86_64::structures::paging::PageTableFlags::empty()};
+        let mut page=ptr&!0xfff;
+        while page<end{if !p.user_page_has_flags(page,required){return false} page+=4096} true
+    }).unwrap_or(false)
+}
+```
+FILE: kernel/src/main.rs
+```
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+extern crate alloc;
+
+mod cap;
+mod console;
+mod elf;
+mod fb;
+mod font;
+mod gdt;
+mod heap;
+mod interrupts;
+mod ipc;
+mod memory;
+mod pic;
+mod process;
+mod scheduler;
+mod secboot;
+mod serial;
+mod syscall;
+mod trap;
+
+use alloc::vec::Vec;
+use bootloader_api::{
+    config::{BootloaderConfig, Mapping},
+    entry_point, BootInfo,
+};
+use core::panic::PanicInfo;
+use x86_64::instructions::interrupts as cpu_interrupts;
+
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
+
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+macro_rules! program {
+    ($name:literal) => {
+        (
+            $name,
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../target/user/x86_64-unknown-none/release/",
+                $name
+            )),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../target/user/x86_64-unknown-none/release/",
+                $name,
+                ".sig"
+            )),
+        )
+    };
+}
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    cpu_interrupts::disable();
+    serial::init();
+    console::init(boot_info.framebuffer.take());
+    println!("[ OK ] Console initialized");
+    gdt::init();
+    println!("[ OK ] GDT + TSS loaded");
+    interrupts::init();
+    println!("[ OK ] IDT loaded");
+
+    let Some(offset) = boot_info.physical_memory_offset.into_option() else { halt_forever() };
+    let boot_info_ref: &'static BootInfo = boot_info;
+    memory::init(offset, &boot_info_ref.memory_regions);
+    pic::init();
+    println!("[ OK ] PIC + PIT initialized");
+    // SAFETY: NX is enabled through the architectural EFER register before
+    // user processes are started.
+    unsafe {
+        x86_64::registers::model_specific::Efer::update(|f| {
+            f.insert(x86_64::registers::model_specific::EferFlags::NO_EXECUTE_ENABLE)
+        });
+    }
+    if !heap::init() { fail("kernel heap") }
+    println!("[ OK ] NX enabled, kernel heap initialized");
+    scheduler::init();
+    println!("[ OK ] scheduler initialized");
+
+    let display_ep = ipc::create_endpoint();
+    let shell_in_ep = ipc::create_endpoint();
+    let fs_ep = ipc::create_endpoint();
+    let shell_reply_ep = ipc::create_endpoint();
+    let app_reply_ep = ipc::create_endpoint();
+
+    println!("[ .. ] handing the screen to the user-mode display driver");
+    let Some((fb_phys, fb_info)) = console::release_screen() else { fail("screen handover") };
+    crate::fb::set(fb_phys, fb_info);
+
+    let display_caps = [
+        cap::Capability { object: cap::Object::Framebuffer, rights: cap::Rights::MAP, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(display_ep), rights: cap::Rights::RECV, badge: 0 },
+    ];
+    let kbd_caps = [
+        cap::Capability { object: cap::Object::IoPort { base: 0x60, len: 1 }, rights: cap::Rights::IN, badge: 0 },
+        cap::Capability { object: cap::Object::Irq(1), rights: cap::Rights::RECV, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(shell_in_ep), rights: cap::Rights::SEND, badge: 0 },
+    ];
+    let fs_caps = [
+        cap::Capability { object: cap::Object::Endpoint(fs_ep), rights: cap::Rights::RECV, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(shell_reply_ep), rights: cap::Rights::SEND, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(app_reply_ep), rights: cap::Rights::SEND, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(display_ep), rights: cap::Rights::SEND, badge: 0 },
+    ];
+    let shell_caps = [
+        cap::Capability { object: cap::Object::Endpoint(shell_in_ep), rights: cap::Rights::RECV, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(display_ep), rights: cap::Rights::SEND, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(fs_ep), rights: cap::Rights::SEND, badge: 1 },
+        cap::Capability { object: cap::Object::Endpoint(shell_reply_ep), rights: cap::Rights::RECV, badge: 0 },
+    ];
+    let app_caps = [
+        cap::Capability { object: cap::Object::Endpoint(fs_ep), rights: cap::Rights::SEND, badge: 2 },
+        cap::Capability { object: cap::Object::Endpoint(app_reply_ep), rights: cap::Rights::RECV, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(display_ep), rights: cap::Rights::SEND, badge: 0 },
+    ];
+    let hello_caps = [
+        cap::Capability { object: cap::Object::Endpoint(display_ep), rights: cap::Rights::SEND, badge: 0 },
+    ];
+
+    let mut verified = 0usize;
+    let mut refused = 0usize;
+
+    for (name, elf, sig, caps, required) in [
+        (program!("display").0, &program!("display").1[..], &program!("display").2[..], &display_caps[..], true),
+        (program!("kbd").0, &program!("kbd").1[..], &program!("kbd").2[..], &kbd_caps[..], true),
+        (program!("fs").0, &program!("fs").1[..], &program!("fs").2[..], &fs_caps[..], true),
+        (program!("shell").0, &program!("shell").1[..], &program!("shell").2[..], &shell_caps[..], true),
+        (program!("app").0, &program!("app").1[..], &program!("app").2[..], &app_caps[..], false),
+    ] {
+        let signature: &[u8; 64] = sig.try_into().unwrap_or_else(|_| fail("invalid embedded signature"));
+        if !secboot::verify(name, elf, signature) {
+            refused += 1;
+            if required {
+                fail(name);
+            }
+            println!("[FAIL] {} refused", name);
+            continue;
+        }
+        if !scheduler::spawn(elf, caps) { fail(name) }
+        verified += 1;
+        println!("[ OK ] spawned {}", name);
+    }
+
+    let (hello_name, hello, hello_sig) = program!("hello");
+    let hello_signature: &[u8; 64] =
+        hello_sig.try_into().unwrap_or_else(|_| fail("invalid embedded signature"));
+
+    let mut tampered = Vec::from(&hello[..]);
+    if !tampered.is_empty() {
+        let middle = tampered.len() / 2;
+        tampered[middle] ^= 0x01;
+    }
+    if secboot::verify("hello (tampered)", &tampered, hello_signature) {
+        if !scheduler::spawn(&tampered, &hello_caps) { fail("hello (tampered)") }
+        verified += 1;
+    } else {
+        refused += 1;
+        println!("[FAIL] hello (tampered) refused");
+    }
+
+    if !secboot::verify(hello_name, hello, hello_signature) {
+        refused += 1;
+        println!("[FAIL] hello refused");
+    } else {
+        if !scheduler::spawn(hello, &hello_caps) { fail(hello_name) }
+        verified += 1;
+        println!("[ OK ] spawned {}", hello_name);
+    }
+
+    println!("[ OK ] user-space drivers started");
+    println!("[SECBOOT] chain: kernel -> {} programs verified, {} refused", verified, refused);
+    cpu_interrupts::enable();
+    loop { x86_64::instructions::hlt(); }
+}
+
+fn fail(what: &str) -> ! {
+    println!("[FAIL] {}", what);
+    halt_forever()
+}
+
+fn halt_forever() -> ! {
+    cpu_interrupts::disable();
+    loop { x86_64::instructions::hlt(); }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    cpu_interrupts::disable();
+    serial_println!("SecureOS panic: {}", info);
+    halt_forever()
+}
+```
+FILE: user/Cargo.toml
+```
+[package]
+name = "user"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "display"
+path = "src/bin/display.rs"
+
+[[bin]]
+name = "kbd"
+path = "src/bin/kbd.rs"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+
+[[bin]]
+name = "buggy"
+path = "src/bin/buggy.rs"
+
+[[bin]]
+name = "fs"
+path = "src/bin/fs.rs"
+
+[[bin]]
+name = "shell"
+path = "src/bin/shell.rs"
+
+[[bin]]
+name = "app"
+path = "src/bin/app.rs"
+
+[profile.release]
+panic = "abort"
+```
+FILE: user/src/lib.rs
+```
+#![no_std]
+
+use core::arch::asm;
+
+pub mod font;
+
+const SYS_WRITE: u64 = 0;
+const SYS_YIELD: u64 = 1;
+const SYS_EXIT: u64 = 2;
+const SYS_GETPID: u64 = 3;
+const SYS_SEND: u64 = 4;
+const SYS_RECV: u64 = 5;
+const SYS_CAP_DROP: u64 = 6;
+const SYS_CAP_DERIVE: u64 = 7;
+const SYS_PORT_IN: u64 = 8;
+const SYS_PORT_OUT: u64 = 9;
+const SYS_IRQ_WAIT: u64 = 10;
+const SYS_FB_INFO: u64 = 11;
+const SYS_FB_MAP: u64 = 12;
+
+#[inline(always)]
+fn syscall0(number: u64) -> (u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    // SAFETY: The syscall ABI preserves all registers except rax and rdx.
+    unsafe {
+        asm!(
+            "int 0x80",
+            in("rax") number,
+            lateout("rax") rax,
+            lateout("rdx") rdx,
+            options(nostack)
+        );
+    }
+    (rax, rdx)
+}
+
+#[inline(always)]
+fn syscall3(number: u64, a: u64, b: u64, c: u64) -> (u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    // SAFETY: The syscall ABI specifies rax, rdi, rsi, and rdx as inputs and
+    // preserves all other registers.
+    unsafe {
+        asm!(
+            "int 0x80",
+            in("rax") number,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            lateout("rax") rax,
+            lateout("rdx") rdx,
+            options(nostack)
+        );
+    }
+    (rax, rdx)
+}
+
+#[inline(always)]
+fn syscall4(number: u64, a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    // SAFETY: The syscall ABI specifies rax, rdi, rsi, rdx, and r10 as inputs.
+    unsafe {
+        asm!(
+            "int 0x80",
+            in("rax") number,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            lateout("rax") rax,
+            lateout("rdx") rdx,
+            options(nostack)
+        );
+    }
+    (rax, rdx)
+}
+
+#[inline(always)]
+fn syscall_recv(number: u64, cap: u64, ptr: u64, len: u64) -> (u64, u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    let r10: u64;
+    // SAFETY: The recv ABI uses rdi/rsi/rdx as inputs and returns rax/rdx/r10.
+    // r10 is declared inout because its input value is unspecified and the
+    // interrupt handler writes the returned message badge into the saved frame.
+    unsafe {
+        asm!(
+            "int 0x80",
+            in("rax") number,
+            in("rdi") cap,
+            in("rsi") ptr,
+            in("rdx") len,
+            inout("r10") 0u64 => r10,
+            lateout("rax") rax,
+            lateout("rdx") rdx,
+            options(nostack)
+        );
+    }
+    (rax, rdx, r10)
+}
+
+fn result(value: u64) -> Result<u64, i64> {
+    if (value as i64) < 0 { Err(value as i64) } else { Ok(value) }
+}
+
+pub fn print(cap: u64, text: &str) -> Result<u64, i64> {
+    let mut sent = 0;
+    for chunk in text.as_bytes().chunks(64) {
+        sent += send_bytes(cap, chunk)?;
+    }
+    Ok(sent)
+}
+
+pub fn yield_now() -> Result<u64, i64> {
+    result(syscall0(SYS_YIELD).0)
+}
+
+pub fn exit(code: u64) -> ! {
+    let _ = syscall3(SYS_EXIT, code, 0, 0);
+    loop {
+        // SAFETY: The process is already terminated if the syscall returns.
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+    }
+}
+
+pub fn send_bytes(cap: u64, data: &[u8]) -> Result<u64, i64> {
+    result(syscall4(
+        SYS_SEND,
+        cap,
+        data.as_ptr() as u64,
+        data.len() as u64,
+        u64::MAX,
+    ).0)
+}
+
+pub fn send(cap: u64, data: &[u8], grant: Option<u64>) -> Result<u64, i64> {
+    result(syscall4(
+        SYS_SEND,
+        cap,
+        data.as_ptr() as u64,
+        data.len() as u64,
+        grant.unwrap_or(u64::MAX),
+    ).0)
+}
+
+pub struct Recv {
+    pub len: usize,
+    pub cap: Option<u64>,
+    pub badge: u64,
+}
+
+pub fn recv(cap: u64, buffer: &mut [u8]) -> Result<Recv, i64> {
+    let (count, received_cap, badge) =
+        syscall_recv(SYS_RECV, cap, buffer.as_mut_ptr() as u64, buffer.len() as u64);
+    if (count as i64) < 0 {
+        Err(count as i64)
+    } else {
+        Ok(Recv {
+            len: count as usize,
+            cap: if received_cap == u64::MAX { None } else { Some(received_cap) },
+            badge,
+        })
+    }
+}
+
+pub fn recv_blocking(cap: u64, buffer: &mut [u8]) -> Recv {
+    loop {
+        match recv(cap, buffer) {
+            Ok(message) => return message,
+            Err(-11) => { let _ = yield_now(); }
+            Err(_) => { let _ = yield_now(); }
+        }
+    }
+}
+
+pub fn cap_drop(cap: u64) -> Result<u64, i64> {
+    result(syscall3(SYS_CAP_DROP, cap, 0, 0).0)
+}
+
+pub fn cap_derive(cap: u64, rights: u64) -> Result<u64, i64> {
+    result(syscall3(SYS_CAP_DERIVE, cap, rights, 0).0)
+}
+
+pub fn port_in(cap: u64, port: u64) -> Result<u64, i64> {
+    result(syscall3(SYS_PORT_IN, cap, port, 0).0)
+}
+
+pub fn port_out(cap: u64, port: u64, value: u64) -> Result<u64, i64> {
+    result(syscall4(SYS_PORT_OUT, cap, port, value, 0).0)
+}
+
+pub fn irq_wait(cap: u64) -> Result<u64, i64> {
+    result(syscall3(SYS_IRQ_WAIT, cap, 0, 0).0)
+}
+
+#[repr(C)]
+pub struct FbInfo {
+    pub width: u64,
+    pub height: u64,
+    pub stride: u64,
+    pub bpp: u64,
+    pub format: u64,
+    pub byte_len: u64,
+}
+
+pub fn fb_info(cap: u64, info: &mut FbInfo) -> Result<u64, i64> {
+    result(syscall3(SYS_FB_INFO, cap, info as *mut FbInfo as u64, 0).0)
+}
+
+pub fn fb_map(cap: u64, address: u64) -> Result<u64, i64> {
+    result(syscall3(SYS_FB_MAP, cap, address, 0).0)
+}
+
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[no_mangle]
+        pub extern "C" fn _start() -> ! {
+            $main();
+            $crate::exit(0)
+        }
+
+        #[panic_handler]
+        fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+            $crate::exit(101)
+        }
+    };
+}
+```
+FILE: user/src/bin/fs.rs
+```
+#![no_std]
+#![no_main]
+
+use user::{entry, print, recv_blocking, send_bytes};
+
+const MAX_FILES: usize = 16;
+const OTHERS_READ: u8 = 1;
+
+#[derive(Clone, Copy)]
+struct File {
+    used: bool,
+    name: [u8; 16],
+    name_len: usize,
+    data: [u8; 48],
+    data_len: usize,
+    owner: u64,
+    mode: u8,
+}
+
+impl File {
+    const EMPTY: Self = Self {
+        used: false,
+        name: [0; 16],
+        name_len: 0,
+        data: [0; 48],
+        data_len: 0,
+        owner: 0,
+        mode: 0,
+    };
+}
+
+static mut FILES: [File; MAX_FILES] = [File::EMPTY; MAX_FILES];
+
+fn valid_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= 16
+        && name.iter().all(|b| b.is_ascii_lowercase()
+            || b.is_ascii_digit() || matches!(*b, b'.' | b'_' | b'-'))
+}
+
+fn equal_name(file: &File, name: &[u8]) -> bool {
+    file.used && file.name_len == name.len() && &file.name[..file.name_len] == name
+}
+
+fn reply(handle: u64, payload: &[u8]) {
+    let mut out = [0u8; 64];
+    let len = core::cmp::min(payload.len(), 63);
+    out[0] = b'O';
+    out[1..1 + len].copy_from_slice(&payload[..len]);
+    let _ = send_bytes(handle, &out[..1 + len]);
+}
+
+fn error(handle: u64, reason: &[u8]) {
+    let mut out = [0u8; 64];
+    let len = core::cmp::min(reason.len(), 63);
+    out[0] = b'E';
+    out[1..1 + len].copy_from_slice(&reason[..len]);
+    let _ = send_bytes(handle, &out[..1 + len]);
+}
+
+fn denied_display(op: u8, name: &[u8], badge: u64) {
+    let mut out = [0u8; 64];
+    let mut n = 0usize;
+    for &b in b"[fs] denied badge " { out[n] = b; n += 1; }
+    let mut digits = [0u8; 20];
+    let mut value = badge;
+    let mut count = 0;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 { break; }
+    }
+    while count > 0 { count -= 1; out[n] = digits[count]; n += 1; }
+    out[n] = b':'; n += 1;
+    out[n] = b' '; n += 1;
+    out[n] = op; n += 1;
+    out[n] = b' '; n += 1;
+    let size = core::cmp::min(name.len(), 64usize.saturating_sub(n + 1));
+    out[n..n + size].copy_from_slice(&name[..size]);
+    n += size;
+    out[n] = b'\n'; n += 1;
+    let _ = print(3, core::str::from_utf8(&out[..n]).unwrap_or(""));
+}
+
+fn main() {
+    // SAFETY: The filesystem process is the sole owner of this static store.
+    unsafe {
+        let initial: [(&[u8], &[u8], u8); 3] = [
+            (b"readme.txt", b"Welcome to SecureOS!", OTHERS_READ),
+            (b"secret.txt", b"top secret: 42", 0),
+            (b"motd.txt", b"Have a secure day.", OTHERS_READ),
+        ];
+        for (slot, (name, data, mode)) in FILES.iter_mut().zip(initial.iter()) {
+            slot.used = true;
+            slot.name[..name.len()].copy_from_slice(name);
+            slot.name_len = name.len();
+            slot.data[..data.len()].copy_from_slice(data);
+            slot.data_len = data.len();
+            slot.owner = 0;
+            slot.mode = *mode;
+        }
+    }
+
+    let mut request = [0u8; 64];
+    loop {
+        let message = recv_blocking(0, &mut request);
+        let badge = message.badge;
+        if badge != 1 && badge != 2 { continue; }
+        let Some(&op) = request.first() else { continue };
+        if message.len < 2 { error(if badge == 1 { 1 } else { 2 }, b"bad request"); continue; }
+        let name_len = request[1] as usize;
+        let name_end = match 2usize.checked_add(name_len) {
+            Some(v) if v <= message.len => v,
+            _ => { error(if badge == 1 { 1 } else { 2 }, b"bad request"); continue; }
+        };
+        let name = &request[2..name_end];
+        let data = &request[name_end..message.len];
+        let route = if badge == 1 { 1 } else { 2 };
+        if op != b'L' && !valid_name(name) {
+            error(route, b"bad request");
+            continue;
+        }
+
+        // SAFETY: The filesystem process exclusively accesses its static file array.
+        unsafe {
+            match op {
+                b'L' => {
+                    let mut payload = [0u8; 63];
+                    let mut n = 0;
+                    for file in FILES.iter() {
+                        if !file.used { continue; }
+                        let need = file.name_len + usize::from(n != 0);
+                        if n + need > payload.len() { break; }
+                        if n != 0 { payload[n] = b' '; n += 1; }
+                        payload[n..n + file.name_len].copy_from_slice(&file.name[..file.name_len]);
+                        n += file.name_len;
+                    }
+                    reply(route, &payload[..n]);
+                }
+                b'R' => {
+                    let found = FILES.iter().position(|f| equal_name(f, name));
+                    match found {
+                        None => error(route, b"not found"),
+                        Some(i) if FILES[i].owner != badge && FILES[i].mode & OTHERS_READ == 0 => {
+                            denied_display(op, name, badge);
+                            error(route, b"denied");
+                        }
+                        Some(i) => reply(route, &FILES[i].data[..FILES[i].data_len]),
+                    }
+                }
+                b'W' => {
+                    if data.len() > 48 { error(route, b"bad request"); continue; }
+                    if let Some(i) = FILES.iter().position(|f| equal_name(f, name)) {
+                        if FILES[i].owner != badge {
+                            denied_display(op, name, badge);
+                            error(route, b"denied");
+                        } else {
+                            FILES[i].data = [0; 48];
+                            FILES[i].data[..data.len()].copy_from_slice(data);
+                            FILES[i].data_len = data.len();
+                            reply(route, b"");
+                        }
+                    } else if let Some(i) = FILES.iter().position(|f| !f.used) {
+                        FILES[i] = File::EMPTY;
+                        FILES[i].used = true;
+                        FILES[i].name[..name.len()].copy_from_slice(name);
+                        FILES[i].name_len = name.len();
+                        FILES[i].data[..data.len()].copy_from_slice(data);
+                        FILES[i].data_len = data.len();
+                        FILES[i].owner = badge;
+                        reply(route, b"");
+                    } else {
+                        error(route, b"full");
+                    }
+                }
+                b'D' => {
+                    match FILES.iter().position(|f| equal_name(f, name)) {
+                        None => error(route, b"not found"),
+                        Some(i) if FILES[i].owner != badge => {
+                            denied_display(op, name, badge);
+                            error(route, b"denied");
+                        }
+                        Some(i) => { FILES[i] = File::EMPTY; reply(route, b""); }
+                    }
+                }
+                _ => error(route, b"bad request"),
+            }
+        }
+    }
+}
+
+entry!(main);
+```
+FILE: user/src/bin/shell.rs
+```
+#![no_std]
+#![no_main]
+
+use user::{entry, print, recv_blocking, send_bytes};
+
+fn display(bytes: &[u8]) {
+    let _ = send_bytes(1, bytes);
+}
+
+fn request(op: u8, name: &[u8], data: &[u8], out: &mut [u8; 64]) -> usize {
+    if name.len() > 16 || 2 + name.len() + data.len() > 64 { return 0; }
+    let len = 2 + name.len() + data.len();
+    out[0] = op;
+    out[1] = name.len() as u8;
+    out[2..2 + name.len()].copy_from_slice(name);
+    out[2 + name.len()..len].copy_from_slice(data);
+    if send_bytes(2, &out[..len]).is_err() { return 0; }
+    let mut response = [0u8; 64];
+    let message = recv_blocking(3, &mut response);
+    let payload_len = message.len.saturating_sub(1);
+    out[..message.len].copy_from_slice(&response[..message.len]);
+    payload_len
+}
+
+fn fs_command(op: u8, name: &[u8], data: &[u8]) {
+    let mut buf = [0u8; 64];
+    let payload_len = request(op, name, data, &mut buf);
+    if payload_len == 0 && buf[0] == 0 { display(b"error: bad request\n"); return; }
+    if buf[0] == b'E' {
+        display(b"error: ");
+        display(&buf[1..1 + payload_len]);
+        display(b"\n");
+    } else {
+        display(&buf[1..1 + payload_len]);
+        if op == b'L' || op == b'R' { display(b"\n"); }
+    }
+}
+
+fn main() {
+    let _ = print(1, "SecureOS shell - type 'help'\n> ");
+    let mut line = [0u8; 60];
+    let mut count = 0usize;
+    let mut key = [0u8; 64];
+    loop {
+        let message = recv_blocking(0, &mut key);
+        for &byte in &key[..message.len] {
+            match byte {
+                8 => {
+                    if count != 0 {
+                        count -= 1;
+                        display(&[8]);
+                    }
+                }
+                b'\n' => {
+                    display(b"\n");
+                    execute(&line[..count]);
+                    count = 0;
+                    display(b"> ");
+                }
+                b if (0x20..=0x7e).contains(&b) && count < line.len() => {
+                    line[count] = b;
+                    count += 1;
+                    display(&[b]);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn execute(line: &[u8]) {
+    let split = line.iter().position(|b| *b == b' ').unwrap_or(line.len());
+    let command = &line[..split];
+    let rest = if split < line.len() { &line[split + 1..] } else { &[] };
+    match command {
+        b"help" => display(b"help echo ls cat write rm whoami clear\n"),
+        b"echo" => { display(rest); display(b"\n"); }
+        b"ls" => fs_command(b'L', b"", b""),
+        b"cat" => fs_command(b'R', rest, b""),
+        b"write" => {
+            let sep = rest.iter().position(|b| *b == b' ');
+            match sep {
+                Some(i) => fs_command(b'W', &rest[..i], &rest[i + 1..]),
+                None => display(b"error: bad request\n"),
+            }
+        }
+        b"rm" => fs_command(b'D', rest, b""),
+        b"whoami" => display(b"badge 1 (shell)\n"),
+        b"clear" => display(&[12]),
+        b"" => {}
+        _ => { display(b"unknown command: "); display(command); display(b"\n"); }
+    }
+}
+
+entry!(main);
+```
+FILE: user/src/bin/app.rs
+```
+#![no_std]
+#![no_main]
+
+use user::{entry, print, recv_blocking, send_bytes};
+
+fn show(bytes: &[u8]) {
+    let _ = send_bytes(2, bytes);
+}
+
+fn command(op: u8, name: &[u8], data: &[u8], response: &mut [u8; 64]) -> usize {
+    let mut request = [0u8; 64];
+    let len = 2 + name.len() + data.len();
+    if len > request.len() { return 0; }
+    request[0] = op;
+    request[1] = name.len() as u8;
+    request[2..2 + name.len()].copy_from_slice(name);
+    request[2 + name.len()..len].copy_from_slice(data);
+    if send_bytes(0, &request[..len]).is_err() { return 0; }
+    let message = recv_blocking(1, response);
+    message.len
+}
+
+fn run_step(label: &[u8], op: u8, name: &[u8], data: &[u8]) {
+    show(b"[app] ");
+    show(label);
+    let mut response = [0u8; 64];
+    let len = command(op, name, data, &mut response);
+    if len == 0 {
+        show(b": error\n");
+    } else if response[0] == b'E' {
+        show(b": error: ");
+        show(&response[1..len]);
+        show(b"\n");
+    } else {
+        show(b": ");
+        show(&response[1..len]);
+        show(b"\n");
+    }
+}
+
+fn main() {
+    let _ = print(2, "[app] starting\n");
+    run_step(b"ls", b'L', b"", b"");
+    run_step(b"cat readme.txt", b'R', b"readme.txt", b"");
+    run_step(b"cat secret.txt", b'R', b"secret.txt", b"");
+    run_step(b"write readme.txt", b'W', b"readme.txt", b"hacked");
+    run_step(b"rm motd.txt", b'D', b"motd.txt", b"");
+    run_step(b"write app.txt", b'W', b"app.txt", b"app data");
+    run_step(b"cat app.txt", b'R', b"app.txt", b"");
+}
+
+entry!(main);
+```

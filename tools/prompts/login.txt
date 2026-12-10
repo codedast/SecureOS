@@ -1,0 +1,40 @@
+Write ONE new Rust module file for the SecureOS compositor: user/src/bin/compositor/login.rs. Return the COMPLETE file (no fragments, no "..." placeholders). It is a child module of compositor.rs (declared there as `mod login;`), #![no_std] context, NO heap, NO alloc. English UI only. Do not ask questions.
+
+PURPOSE: a full-screen, GNOME-like graphical login (disk unlock) screen drawn by the compositor at boot, shown until the encrypted disk is unlocked. While it is shown, NO keystroke reaches any application: the compositor routes every key to this module. The passphrase is sent ONLY to the file server.
+
+ITEMS AVAILABLE FROM THE PARENT (use `use super::{...}`; all are private items of the parent, which a child module may use):
+  struct Rect { x: i32, y: i32, w: i32, h: i32 }  (Copy, Default) with Rect::new(x,y,w,h), .right(), .bottom(), .empty(), .contains(x,y), .intersect(b), .union(b)
+  struct Canvas<'a> { pixels, pitch, clip: Rect, view }  methods: c.fill(r: Rect, color: u32), c.round(r: Rect, radius: i32, color: u32), c.ink(x, y, fg: u32, alpha: u8)
+  struct Font { size, w: i32, h: i32 } (Copy)  methods: font.text(c, x, y, s: &[u8], fg: u32, bold: bool), font.center(c, r: Rect, s: &[u8], fg: u32, bold: bool)
+  enum Key { None, Toggle, Snap(u8), Escape, Ascii(u8), Special(u8), Ctrl(u8) } (Copy). Ascii(8) = Backspace, Ascii(b'\n') = Enter, Special(9) = keypad Enter, Ascii(32..=126) printable.
+  const LIGHT: u32 = 0xf1f1f4; const MUTED: u32 = 0xbfc0cc;
+  user::send_bytes(cap: u64, data: &[u8]) -> Result<u64, i64>
+Colors are 0x00RRGGBB.
+
+CAPABILITY HANDLES (define as pub consts in this module): pub const LOGIN_FS: u64 = 9 (SEND to the file server, kernel badge 7 = "login"); pub const LOGIN_REPLY: u64 = 10 (RECV replies from the file server; the PARENT polls it with user::recv and passes the bytes to Login::reply, you never recv).
+
+FILE SERVER PROTOCOL: unlock request = [b'U', 0, passphrase bytes (1..=32)]. Reply = [b'O', text...] on success, or [b'E', reason...] where reason is "wrong passphrase", "locked out", "already unlocked" or other text. The server itself counts 3 failed tries and then answers "locked out" forever (until reboot).
+
+API (exactly these pub items; the parent calls them):
+  pub struct Login { ... }   — fields private. Holds pass: [u8; 32], len: usize, a state enum { Typing, Waiting, LockedOut, Unlocked }, failures: u8, and a short status message (&'static [u8]).
+  pub fn new() -> Self
+  pub fn unlocked(&self) -> bool
+  pub fn key(&mut self, key: Key) -> bool    — returns true when the screen must be redrawn.
+      Typing: printable Ascii 32..=126 appends if len < 32 (ignore otherwise); Ascii(8) deletes last char (zero the removed byte); Escape clears the whole field (zeroize); Enter / Special(9) with len >= 1: build the request in a local [u8; 34], send it with send_bytes(LOGIN_FS, ..), then ZEROIZE both the local request buffer and self.pass (volatile writes via core::ptr::write_volatile, followed by core::sync::atomic::compiler_fence(SeqCst)), set len = 0, state = Waiting, message "Unlocking…" written as b"Unlocking...". If send fails: state Typing, message b"File server unavailable". Enter with len 0: message b"Enter your passphrase". Any other key: ignore (false).
+      Waiting / LockedOut / Unlocked: ignore all keys (return false). Never echo the characters anywhere.
+  pub fn reply(&mut self, bytes: &[u8]) -> bool   — only acts while state == Waiting (otherwise return false). bytes[0]==b'O' or the text after the first byte starts with b"already unlocked" -> state Unlocked. Text starts with b"locked out" -> LockedOut, message b"Too many failed attempts. Restart the computer to try again.". Text starts with b"wrong passphrase" -> failures += 1, back to Typing, message b"Wrong passphrase. Try again." (if the server ever replies wrong passphrase with failures >= 3, treat as LockedOut). Anything else -> Typing, message b"Could not unlock the disk". Returns true (redraw).
+  pub fn draw(&self, c: &mut Canvas<'_>, screen: Rect, font: Font, clock: &[u8])
+  impl Drop for Login: zeroize pass (volatile + fence).
+
+DRAWING (screen may be any size from 640x480 to 3840x2160; every coordinate computed from `screen`; never index pixels yourself, only use c.fill / c.round / c.ink / font.text / font.center which clip):
+  - Background: vertical gradient over the whole screen from 0x1a237e (top) to 0x4a148c (bottom), drawn ONLY for rows inside c.clip (loop y over c.clip.y..c.clip.bottom(), one c.fill per row of width c.clip.w) to stay fast; then darken effect is not needed.
+  - Top bar: height 32 (36 if screen.h >= 900), color 0x1e1e1e, clock text centered in it (LIGHT, bold), "SecureOS" at the left (font.text, x 12, LIGHT bold), and a small lock glyph at the right: a 10x8 filled rounded rect body with a 6x6 ring shackle above drawn with c.round outline (two rounds: outer LIGHT, inner 0x1e1e1e), muted.
+  - Center column: avatar circle diameter 96 (scale: min(96, screen.h/6)) at about 30% screen height: c.round with radius = d/2 color 0x3584e4, with the letter "U" centered in it (bold LIGHT). Below it the user name "user" centered (LIGHT bold). Below that, a line "Unlock disk to sign in" (MUTED).
+  - Passphrase entry: width min(320, screen.w - 40), height font.h + 18, rounded radius 8; border 0x3584e4 when Typing else 0x5e5e6a (draw border round then inner round 1px smaller color 0x2a2a33). Inside: one filled dot (circle, diameter 8, LIGHT, drawn with c.round radius 4) per typed character, left-aligned with 12 px padding and 14 px spacing, clipped to the entry width; when len == 0 and Typing, the placeholder "Passphrase" in MUTED. A 2 px wide text-cursor bar (LIGHT) after the last dot while Typing.
+  - Under the entry: a "Unlock" button (rounded radius 8, color 0x3584e4 when Typing and len>0, else 0x3a3a44), same width as the entry, label centered LIGHT bold. (The mouse is not used on this screen; the button is visual, Enter activates.)
+  - Status line under the button, centered: the message; red 0xff7b72 for wrong / locked out / errors, MUTED for "Unlocking..." and for "Enter your passphrase". If failures > 0 and state Typing also show "Attempt N of 3" below in MUTED (N = failures + 1, as an ASCII digit).
+  - LockedOut: the entry and button are drawn greyed (0x3a3a44) and the entry shows the text "Locked" in MUTED.
+  - Bottom: centered small hint "SecureOS - encrypted storage (XChaCha20-Poly1305)" in MUTED, 24 px above the bottom edge.
+  All text must be clipped by font.center's width logic or by computing max chars = width / font.w; never slice past a buffer length.
+
+SECURITY RULES: the passphrase must exist only in self.pass and the local request buffer; never copy it elsewhere, never format it, never log it, never pass it to the parent. Zeroize as specified. No unsafe code except write_volatile for zeroizing (document it with a // SAFETY: comment). No panics: no unwrap, no indexing that can go out of bounds (use .get / min).

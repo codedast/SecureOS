@@ -1,0 +1,188 @@
+Phase 2 of SecureOS (Rust, x86_64-unknown-none, bootloader_api 0.11, booted via BIOS in VirtualBox). Current kernel/src/main.rs is below. Restructure it into modules and add memory management and interrupts.
+
+Allowed dependencies (kernel/Cargo.toml): bootloader_api = "0.11", x86_64 = "0.15", spin = "0.9". Nothing else.
+
+Files to produce (complete):
+- kernel/Cargo.toml
+- kernel/src/main.rs : entry_point!(kernel_main, config = &BOOTLOADER_CONFIG) where BOOTLOADER_CONFIG maps physical memory: `config.mappings.physical_memory = Some(Mapping::Dynamic);`. Init order: serial -> console -> gdt -> idt -> memory -> pic+pit -> enable interrupts. Print a status line for each step to BOTH serial and screen ("[ OK ] GDT + TSS loaded" etc). Then run self-tests: (a) trigger int3 and show it was handled and execution continued, (b) allocate 3 physical frames and print their addresses, (c) translate a virtual address via page tables and print it. Then print "Type on the keyboard:" and idle with `hlt` loop.
+- kernel/src/serial.rs : COM1 driver (keep existing bounded-wait logic), behind spin::Mutex, plus serial_print!/serial_println! macros.
+- kernel/src/console.rs : framebuffer text console behind spin::Mutex: 8x8 font scaled 2x with COMPLETE printable ASCII 0x20..0x7E glyph table (standard public-domain 8x8 font, MSB = leftmost), cursor, newline, backspace, scrolling (copy rows up), Rgb/Bgr/U8 formats, colors fg/bg. Implement core::fmt::Write. Macros print!/println! that write to console AND serial. Must not deadlock if used from an interrupt handler: interrupt handlers use x86_64::instructions::interrupts::without_interrupts around locking, and the macros themselves wrap in without_interrupts.
+- kernel/src/gdt.rs : GDT with kernel code segment + TSS; TSS has a dedicated 20 KiB IST stack for double faults (index 0). Load CS and TSS.
+- kernel/src/interrupts.rs : IDT (spin::Lazy or lazy init via spin::Once) with handlers for breakpoint, double fault (uses IST 0, panics), page fault (print CR2 + error code, then halt forever — never return), general protection fault (print and halt). Timer IRQ0 handler increments an AtomicU64 tick counter and every 100 ticks updates a "uptime: N s" readout in the top-right corner of the screen (use try_lock on console; skip if busy). Keyboard IRQ1 handler reads port 0x60, translates PS/2 scancode set 1 (make codes only, letters, digits, space, enter, backspace, basic punctuation, shift handling) and echoes to console. Send EOI correctly.
+- kernel/src/pic.rs : hand-written 8259 PIC remap to offsets 32/40, mask everything except IRQ0 and IRQ1, EOI function. PIT channel 0 programmed to 100 Hz.
+- kernel/src/memory.rs : OffsetPageTable init from physical_memory_offset; BootInfoFrameAllocator that iterates usable regions from the memory map (store index, no heap); function to translate addresses. Print total usable memory in MiB.
+
+Security requirements: every unsafe block has a SAFETY comment; no unwrap() in interrupt handlers; page fault handler never returns; mark frame allocator unsafe-to-construct with doc explaining why; the console must bounds-check all framebuffer writes.
+
+Current main.rs:
+#![no_std]
+#![no_main]
+
+use bootloader_api::{
+    entry_point,
+    info::{FrameBuffer, PixelFormat},
+    BootInfo,
+};
+use core::{arch::asm, panic::PanicInfo};
+
+entry_point!(kernel_main);
+
+const COM1: u16 = 0x3f8;
+const TEXT: &[u8] = b"SecureOS v0.1 - kernel booted";
+const SCALE: usize = 2;
+const GLYPH_SIZE: usize = 8 * SCALE;
+const MARGIN: usize = 16;
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    serial_init();
+    serial_write(b"SecureOS: kernel booted\r\n");
+
+    if let Some(framebuffer) = boot_info.framebuffer.take() {
+        draw_boot_screen(framebuffer);
+    }
+
+    halt()
+}
+
+fn serial_init() {
+    // SAFETY: The kernel runs at ring 0 and owns the legacy COM1 registers.
+    unsafe {
+        outb(COM1 + 3, 0x03); // Clear DLAB, select 8N1.
+        outb(COM1 + 1, 0x00); // Disable UART interrupts.
+        outb(COM1 + 3, 0x83); // Set DLAB to access the divisor.
+        outb(COM1, 0x01);     // Divisor 1: 115200 baud on a standard UART.
+        outb(COM1 + 1, 0x00);
+        outb(COM1 + 3, 0x03); // Restore 8N1 and clear DLAB.
+        outb(COM1 + 2, 0x07); // Enable and clear the FIFOs.
+        outb(COM1 + 4, 0x03); // Assert DTR and RTS.
+    }
+}
+
+fn serial_write(bytes: &[u8]) {
+    for &byte in bytes {
+        // Bound the wait so an unavailable UART cannot stall boot or panic.
+        for _ in 0..100_000 {
+            // SAFETY: Ring 0 may read the COM1 line-status register.
+            let status = unsafe { inb(COM1 + 5) };
+            if status & 0x20 != 0 {
+                // SAFETY: COM1 is owned by the kernel, DLAB is clear, and
+                // the line-status register reports an empty transmit register.
+                unsafe { outb(COM1, byte) };
+                break;
+            }
+        }
+    }
+}
+
+/// The caller must have I/O permission and own the addressed device register.
+unsafe fn outb(port: u16, value: u8) {
+    // SAFETY: The caller guarantees that this port may be written.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// The caller must have I/O permission and own the addressed device register.
+unsafe fn inb(port: u16) -> u8 {
+    let value: u8;
+    // SAFETY: The caller guarantees that this port may be read.
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") value,
+            options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn draw_boot_screen(mut framebuffer: FrameBuffer) {
+    let info = framebuffer.info();
+    let (background, channels) = match info.pixel_format {
+        PixelFormat::Rgb => ([8, 16, 48], 3),
+        PixelFormat::Bgr => ([48, 16, 8], 3),
+        PixelFormat::U8 => ([18, 0, 0], 1), // Grayscale equivalent.
+        _ => return,
+    };
+
+    let bpp = info.bytes_per_pixel;
+    if bpp < channels || info.width > info.stride {
+        return;
+    }
+    let Some(pitch) = info.stride.checked_mul(bpp) else {
+        return;
+    };
+    if pitch == 0 {
+        return;
+    }
+
+    // Stride counts pixels, including row padding. Write only visible pixels
+    // and leave any extra bytes within each pixel untouched.
+    let buffer = framebuffer.buffer_mut();
+    for row in buffer.chunks_mut(pitch).take(info.height) {
+        for pixel in row.chunks_exact_mut(bpp).take(info.width) {
+            pixel[..channels].copy_from_slice(&background[..channels]);
+        }
+    }
+
+    for (y, row) in buffer
+        .chunks_mut(pitch)
+        .take(info.height)
+        .skip(MARGIN)
+        .take(GLYPH_SIZE)
+        .enumerate()
+    {
+        for (x, pixel) in row
+            .chunks_exact_mut(bpp)
+            .take(info.width)
+            .skip(MARGIN)
+            .take(TEXT.len() * GLYPH_SIZE)
+            .enumerate()
+        {
+            let bits = glyph(TEXT[x / GLYPH_SIZE])[y / SCALE];
+            let mask = 0x80u8 >> ((x % GLYPH_SIZE) / SCALE);
+            if bits & mask != 0 {
+                pixel[..channels].fill(0xff);
+            }
+        }
+    }
+}
+
+// Each byte is one row; the most significant bit is the leftmost pixel.
+fn glyph(byte: u8) -> [u8; 8] {
+    match byte {
+        b'O' => [0x38, 0x44, 0x44, 0x44, 0x44, 0x44, 0x38, 0],
+        b'S' => [0x38, 0x44, 0x40, 0x38, 0x04, 0x44, 0x38, 0],
+        b'b' => [0x40, 0x40, 0x58, 0x64, 0x44, 0x44, 0x78, 0],
+        b'c' => [0, 0, 0x38, 0x44, 0x40, 0x44, 0x38, 0],
+        b'd' => [0x04, 0x04, 0x34, 0x4c, 0x44, 0x44, 0x3c, 0],
+        b'e' => [0, 0, 0x38, 0x44, 0x7c, 0x40, 0x38, 0],
+        b'k' => [0x40, 0x40, 0x48, 0x50, 0x60, 0x50, 0x48, 0],
+        b'l' => [0x30, 0x10, 0x10, 0x10, 0x10, 0x10, 0x38, 0],
+        b'n' => [0, 0, 0x58, 0x64, 0x44, 0x44, 0x44, 0],
+        b'o' => [0, 0, 0x38, 0x44, 0x44, 0x44, 0x38, 0],
+        b'r' => [0, 0, 0x58, 0x64, 0x40, 0x40, 0x40, 0],
+        b't' => [0x10, 0x10, 0x38, 0x10, 0x10, 0x14, 0x08, 0],
+        b'u' => [0, 0, 0x44, 0x44, 0x44, 0x4c, 0x34, 0],
+        b'v' => [0, 0, 0x44, 0x44, 0x44, 0x28, 0x10, 0],
+        b'0' => [0x38, 0x44, 0x4c, 0x54, 0x64, 0x44, 0x38, 0],
+        b'1' => [0x10, 0x30, 0x10, 0x10, 0x10, 0x10, 0x38, 0],
+        b'.' => [0, 0, 0, 0, 0, 0x18, 0x18, 0],
+        b'-' => [0, 0, 0, 0x38, 0, 0, 0, 0],
+        b':' => [0, 0x18, 0x18, 0, 0, 0x18, 0x18, 0],
+        b' ' => [0; 8],
+        _ => [0; 8],
+    }
+}
+
+fn halt() -> ! {
+    loop {
+        // SAFETY: The kernel runs at ring 0. With no installed interrupt
+        // handlers, mask interrupts before halting on this terminal path.
+        unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo<'_>) -> ! {
+    serial_write(b"SecureOS: kernel panic\r\n");
+    halt()
+}

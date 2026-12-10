@@ -1,0 +1,91 @@
+Phase 10c: the "Text Editor" app for SecureOS, user/src/bin/texteditor.rs (+ add [[bin]] texteditor to user/Cargo.toml; return both files). No heap allocator (static/stack arrays only). All UI text English.
+Caps: h0 COMPOSITOR SEND|GRANT (badge 20 set by the kernel), h1 EDITOR_IN RECV (events from the compositor), h2 Memory{2048 pages}.
+User API (user crate): shm_create(mem_cap, pages)->Result<u64 handle,i64>, shm_map(cap, vaddr)->Result<u64,i64>, send_with_grant(cap, &[u8], grant_handle), send_bytes(cap, &[u8]), recv(cap, &mut buf)->Result<Recv{len,cap:Option<u64>,badge},i64> (Err(-11) = empty), yield_now(), entry!(main). Font: noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight} (Size16, Regular/Bold), raster.raster() is rows of intensity u8.
+
+STARTUP: window body W=640, H=420 pixels. pages = ceil(W*H*4/4096). shm_create(2, pages) -> shm handle; shm_map(handle, 0x4000_1C00_0000); the buffer is u32 0x00RRGGBB, stride W. Draw the initial UI, then send [b'C', W u16 LE, H u16 LE, title_len, "Untitled"] to h0 granting the shm handle (send_with_grant). Wait (recv on h1, yield on Empty) for [b'O'] before proceeding; ignore other messages until then.
+UI (GNOME Text Editor-like, dark): background #1e1e1e; left gutter (width for 3 digits + padding) #252526 with right-aligned line numbers #858585; text #d4d4d4; current line highlight #2a2d2e; caret: 2px wide #aeafad bar; bottom status bar (height = line height + 8) #2d2d30 with left "Ln X, Col Y" and right "N characters    English (US)    UTF-8". Line height = raster height + 4.
+EDITING: buffer of up to 16384 bytes of printable ASCII and '\n' (UTF-8 text input will come later; reject non-ASCII for now). Cursor is a byte index. Events from h1:
+  [b'T', bytes...] insert bytes at the cursor (skip if the buffer is full).
+  [b'k', code]: 1 Left, 2 Right, 3 Up (same column, clamped to the line length), 4 Down, 5 Home (line start), 6 End (line end), 7 Delete (char after cursor), 8 Backspace, 9 Enter (insert '\n'), 10 Tab (insert 4 spaces).
+  [b'P', x u16, y u16, buttons]: place the cursor at the clicked line/column (clamped); clicks in the gutter go to column 0; clicks in the status bar are ignored.
+  [b'F', f]: remember focus; when unfocused draw the caret hollow/dim.
+  [b'X']: hide request -> keep running and keep the text (the compositor hides the window; it can be shown again from the dock).
+Vertical scrolling keeps the cursor line visible; long lines are clipped (no wrap) with horizontal scroll that keeps the cursor column visible.
+After each change: redraw only what is needed or the whole body (simple is fine), then send [b'D'] to h0. Coalesce: process all pending events (recv until Empty) before redrawing once.
+Bounds-check every pixel write against W*H.
+
+Current user/Cargo.toml:
+```toml
+[package]
+name = "user"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "display"
+path = "src/bin/display.rs"
+
+[[bin]]
+name = "kbd"
+path = "src/bin/kbd.rs"
+
+[[bin]]
+name = "input"
+path = "src/bin/input.rs"
+
+[[bin]]
+name = "vboxmouse"
+path = "src/bin/vboxmouse.rs"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+
+[[bin]]
+name = "buggy"
+path = "src/bin/buggy.rs"
+
+[[bin]]
+name = "fs"
+path = "src/bin/fs.rs"
+
+[[bin]]
+name = "shell"
+path = "src/bin/shell.rs"
+
+[[bin]]
+name = "app"
+path = "src/bin/app.rs"
+
+[[bin]]
+name = "disk"
+path = "src/bin/disk.rs"
+
+[[bin]]
+name = "sysfuzz"
+path = "src/bin/sysfuzz.rs"
+
+[[bin]]
+name = "net"
+path = "src/bin/net.rs"
+
+[[bin]]
+name = "compositor"
+path = "src/bin/compositor.rs"
+
+[dependencies]
+chacha20poly1305 = { version = "0.10", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = { version = "0.10", default-features = false }
+noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "bold", "size_16", "size_20", "unicode-basic-latin", "unicode-specials"] }
+
+[profile.release]
+panic = "abort"
+```
+user/src/lib.rs public API:
+6:pub fn shm_create(mem_cap: u64, pages: u64) -> Result<u64, i64> {
+10:pub fn shm_map(cap: u64, vaddr: u64) -> Result<u64, i64> {
+14:pub fn send_with_grant(cap: u64, bytes: &[u8], grant_handle: u64) -> Result<u64, i64> {

@@ -1,0 +1,10 @@
+Phase 12d: rewrite the SecureOS Linux test program linuxapp/src/main.rs (COMPLETE file; #![no_std] #![no_main]; NO dependencies; only the raw Linux `syscall` instruction; keep the existing _start/rsp handling style and panic -> exit_group(101)). It is an interactive test that runs inside the "Linux Terminal" window (an xterm-like VT100 emulator; stdin/stdout are a tty). Do not ask questions.
+Steps:
+ 1. write(1): "\x1b[2J\x1b[H\x1b[1;32mSecureOS Linux compatibility test\x1b[0m\r\n" then uname line, pid line (as before).
+ 2. ioctl(1, TIOCGWINSZ) and print "terminal: COLSxROWS".
+ 3. File test: open("notes-linux.txt", O_CREAT|O_TRUNC|O_WRONLY, 0644), write "written by a Linux program\n", close; open again O_RDONLY, fstat -> print size, read and print the content in cyan; close.
+ 4. getcwd -> print it. access("/etc/passwd") -> print the errno (expect 2).
+ 5. Raw-mode key test: TCGETS, save; clear ICANON|ECHO in lflag, TCSETS; print "Press keys (q to quit):\r\n"; loop read(0, 1 byte): print the byte as "key: 0xNN\r\n" (and for printable bytes also the char); quit on 'q'. Restore termios.
+ 6. Canonical test: print "Type a line and press Enter: "; read(0, buf, 128) and echo it back as "you typed: ...".
+ 7. print "\x1b[1;33mAll tests done.\x1b[0m\r\n" then exit_group(0).
+Use only these syscalls: read 0, write 1, open 2, close 3, fstat 5, ioctl 16, access 21, getpid 39, uname 63, getcwd 79, exit_group 231.

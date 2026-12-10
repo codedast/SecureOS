@@ -1,0 +1,22 @@
+Write ONE new Rust module file for the SecureOS compositor: user/src/bin/compositor/alerts.rs. Return the COMPLETE file. It is a child module of compositor.rs (declared there as `mod alerts;`), no_std, NO heap. English only. Do not ask questions.
+
+PURPOSE: GNOME-like security notification banners. The security guardian sends alerts; the compositor shows them on top of everything (also over the login screen) until the user clicks them away. Only the compositor draws them, so no app can fake or hide one.
+
+ITEMS FROM THE PARENT (use super::{...}):
+  struct Rect { x: i32, y: i32, w: i32, h: i32 } (Copy, Default, PartialEq) with Rect::new(x,y,w,h), .right(), .bottom(), .empty(), .contains(x,y), .intersect(b), .union(b)
+  struct Canvas<'a> with methods c.fill(r: Rect, color: u32), c.round(r: Rect, radius: i32, color: u32), field c.clip: Rect
+  struct Font { w: i32, h: i32, .. } (Copy) with font.text(c, x, y, s: &[u8], fg: u32, bold: bool), font.center(c, r: Rect, s: &[u8], fg: u32, bold: bool)
+  const LIGHT: u32 = 0xf1f1f4; const MUTED: u32 = 0xbfc0cc;  colors are 0x00RRGGBB.
+
+API (exactly these pub items):
+  pub struct Alerts { ... }  — up to 4 alerts, newest first: each { level: u8 (1 notice, 2 warning, 3 critical), text: [u8; 100], len: usize }.
+  pub const fn new() -> Self
+  pub fn push(&mut self, level: u8, text: &[u8])   — clamp level to 1..=3; copy at most 100 bytes, replacing bytes outside 32..=126 with b'?'; ignore empty text; insert at the front, dropping the oldest when 4 are shown.
+  pub fn is_empty(&self) -> bool
+  pub fn bounds(&self, screen: Rect, font: Font, bar: i32) -> Rect   — the union of all banner rects (Rect::default() if none); the parent damages this before/after changes.
+  pub fn click(&mut self, x: i32, y: i32, screen: Rect, font: Font, bar: i32) -> bool   — if (x,y) is inside a banner, remove that banner and return true (the click is consumed), else false.
+  pub fn draw(&self, c: &mut Canvas<'_>, screen: Rect, font: Font, bar: i32)
+
+LAYOUT (compute from screen; any size 640x480..3840x2160): banner width w = min(560, screen.w - 40); x = screen.x + (screen.w - w) / 2; first banner y = screen.y + bar + 10; height h = 2 * font.h + 26; 8 px gap between banners. A private fn banner_rect(i, screen, font, bar) -> Rect used by bounds/click/draw so they always agree.
+DRAW each banner: shadow round (offset 3,3, radius 12, 0x101014); body round radius 12 color 0x2b2b31; a 6 px wide accent bar on the left inside the body (c.fill, clipped to the body) colored by level: 1 0x3584e4, 2 0xe5a50a, 3 0xe01b24; a circle icon (diameter font.h + 6, same accent color) with "!" centered in it (LIGHT bold), at 14 px from the left edge, vertically centered; title line (bold, LIGHT) "Security notice" / "Security warning" / "SECURITY ALERT" at (icon right + 12, y + 8); the message text on the second line (LIGHT, regular, y + 8 + font.h + 6), truncated to the chars that fit: max_chars = (banner right - 16 - text x) / font.w; when truncated end it with "..." (replace the last 3 visible chars). A muted "x" at the right edge of the title line (visual hint; any click on the banner dismisses it).
+All slicing via .get or min; no unwrap; no unsafe; no panics.

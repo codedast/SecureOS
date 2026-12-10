@@ -1,0 +1,15 @@
+error: could not compile `kernel` (bin "kernel") due to 14 previous errors; 3 warnings emitted	
+error[E0133]: call to unsafe function `model_specific::x86_64::<impl Efer>::update` is unsafe and requires unsafe function or block	  --> kernel\src\main.rs:59:5
+error[E0425]: cannot find function `table_for_current` in module `crate::scheduler`	  --> kernel\src\syscall.rs:47:39
+error[E0432]: unresolved import `x86_64::structures::paging::PageTableLevel`	   --> kernel\src\process.rs:116:9
+error[E0599]: no associated function or constant named `USER` found for struct `PageTableFlags` in the current scope	  --> kernel\src\process.rs:62:67
+error[E0599]: no associated function or constant named `USER` found for struct `PageTableFlags` in the current scope	  --> kernel\src\process.rs:71:71
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\heap.rs:24:38
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:32:35
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:50:37
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:51:40
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:51:66
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:52:24
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:52:50
+error[E0599]: no method named `translate_addr` found for mutable reference `&mut OffsetPageTable<'static>` in the current scope	   --> kernel\src\process.rs:118:12
+error[E0599]: no method named `translate_addr` found for struct `OffsetPageTable<'a>` in the current scope	   --> kernel\src\process.rs:110:23

@@ -1,0 +1,69 @@
+crypto: pub fn zeroize(bytes: &mut [u8])
+crypto: pub fn derive_key(pass: &[u8], salt: &[u8
+crypto: pub fn keycheck_make(key: &[u8
+crypto: pub fn keycheck_ok(key: &[u8
+crypto: pub fn random_nonce() -> Option<[u8
+crypto: pub fn seal_block( key: &[u8
+crypto: pub fn open_block( key: &[u8
+crypto: pub fn open_v2_record( key: &[u8
+store: pub const BLOCK_SIZE: usize = 4096
+store: pub struct Disk
+store: pub fn init() -> Option<Self>
+store: pub fn sectors(&mut self) -> Option<u32>
+store: pub fn read_sectors(&mut self, lba: u32, count: usize, out: &mut [u8]) -> bool
+store: pub fn write_sectors(&mut self, lba: u32, data: &[u8]) -> bool
+store: pub fn flush(&mut self) -> bool
+store: pub fn legacy_read(&mut self, lba: u32, out: &mut [u8
+store: pub struct Header
+store: pub fn for_sectors( sectors: u32, salt: [u8
+store: pub fn parse(raw: &[u8
+store: pub fn encode(&self) -> [u8
+store: pub struct Store
+store: pub fn new(mut disk: Disk, hdr: Header, mut key: [u8
+store: pub fn read_block(&mut self, b: u32, out: &mut [u8
+store: pub fn write_block(&mut self, b: u32, data: &[u8
+store: pub fn read_plain(&mut self, b: u32, out: &mut [u8
+store: pub fn write_plain(&mut self, b: u32, data: &[u8
+store: pub fn flush(&mut self) -> bool
+store: pub fn wipe_key(&mut self)
+store:   fields/variants: failed: bool, sectors: Option<u32>,
+store:   fields/variants: pub salt: [u8; 16], pub keycheck_ct: [u8; 16], pub keycheck_tag: [u8; 16], pub total_blocks: u32, pub table_start: u32, pub table_blocks: u32, pub bitmap_start: u32, pub bitmap_blocks: u32, pub inode_start: u32, pub inode_blocks: u32, pub data_start: u32,
+store:   fields/variants: // Raw access is for header discovery and migration. Do not use it to // modify a mounted volume behind the block caches. pub disk: Disk, pub hdr: Header, pub tampered: bool, mounted_header: Header, key: [u8; 32], keyed: bool, failed: bool, table_block: u32, table: [u8; BLOCK_SIZE], cached: [u32; CACHE_SLOTS],
+meta: pub const INODE_SIZE: usize = 128
+meta: pub const MAX_INODES: usize = 1024
+meta: pub const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024
+meta: pub struct Inode
+meta: pub const fn empty(kind: u8) -> Self
+meta: pub fn encode(&self) -> [u8
+meta: pub fn decode(raw: &[u8
+meta: pub struct Meta
+meta: pub fn with<R>(f: impl FnOnce(&mut Self) -> R) -> Option<R>
+meta: pub fn wipe(&mut self)
+meta: pub fn load(store: &mut Store) -> bool
+meta: pub fn format(store: &mut Store) -> bool
+meta: pub fn alloc_block(&mut self) -> Option<u32>
+meta: pub fn free_block(&mut self, b: u32)
+meta: pub fn is_data_block(&self, b: u32) -> bool
+meta: pub fn alloc_inode(&mut self) -> Option<u32>
+meta: pub fn inode(&self, i: u32) -> Option<Inode>
+meta: pub fn set_inode(&mut self, i: u32, n: &Inode)
+meta: pub fn free_count(&self) -> u32
+meta: pub fn sync(&mut self, store: &mut Store) -> bool
+meta:   fields/variants: pub kind: u8, pub flags: u8, pub size: u64, pub mtime: u64, pub direct: [u32; 12], pub indirect: u32, pub dindirect: u32,
+meta:   fields/variants: bitmap: [u8; MAX_BITMAP_BLOCKS * BLOCK_SIZE], inodes: [u8; INODE_BLOCKS * BLOCK_SIZE], bitmap_dirty: u32, inode_dirty: u32, header: Option<Header>,
+tree: pub enum FsError
+tree: pub fn reason(&self) -> &'static [u8]
+tree: pub fn valid_name(name: &[u8]) -> bool
+tree: pub fn split_path<'a>(path: &'a [u8], out: &mut [&'a [u8]
+tree: pub fn read(st: &mut Store, m: &mut Meta, ino: u32, offset: u64, out: &mut [u8]) -> Result<usize>
+tree: pub fn write(st: &mut Store, m: &mut Meta, ino: u32, offset: u64, data: &[u8]) -> Result<usize>
+tree: pub fn truncate(st: &mut Store, m: &mut Meta, ino: u32, size: u64) -> Result<()>
+tree: pub fn lookup(st: &mut Store, m: &mut Meta, dir: u32, name: &[u8]) -> Result<Option<(u32, u8)>>
+tree: pub fn resolve(st: &mut Store, m: &mut Meta, root: u32, path: &[u8]) -> Result<u32>
+tree: pub fn resolve_parent( st: &mut Store, m: &mut Meta, root: u32, path: &[u8], ) -> Result<(u32, usize, usize)>
+tree: pub fn create(st: &mut Store, m: &mut Meta, dir: u32, name: &[u8], kind: u8, flags: u8) -> Result<u32>
+tree: pub fn remove(st: &mut Store, m: &mut Meta, dir: u32, name: &[u8]) -> Result<()>
+tree: pub fn rename( st: &mut Store, m: &mut Meta, sdir: u32, sname: &[u8], ddir: u32, dname: &[u8], ) -> Result<()>
+tree: pub fn list( st: &mut Store, m: &mut Meta, dir: u32, start: u32, cb: &mut dyn FnMut(u32, &[u8], u8, u64) -> bool, ) -> Result<()>
+tree: pub fn mkdir_p(st: &mut Store, m: &mut Meta, root: u32, path: &[u8]) -> Result<u32>
+tree:   fields/variants: NotFound, Exists, NotDir, IsDir, NotEmpty, Denied, NoSpace, TooLarge, Invalid, Io, Tampered,

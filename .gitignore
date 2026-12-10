@@ -1,0 +1,21 @@
+# Secrets: NEVER publish
+.env
+keys/
+
+# Build output and disk images
+target/
+*.img
+*.vdi
+serial.log
+fuzz/crashes/
+
+# Local test artifacts
+/shot_*.png
+/screenshot.png
+tools/*.bak/
+tools/kernel.phase*.bak/
+tools/prompts/*.out.md
+tools/prompts/*.err
+
+# Third-party binaries (download and verify them yourself, see README)
+third_party/

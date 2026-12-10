@@ -1,0 +1,93 @@
+# SecureOS encrypted file system v3 — shared design (all three parts follow this exactly)
+
+Program: user/src/bin/fs/ (bin "fs", path "src/bin/fs/main.rs"), modules: crypto.rs, store.rs, meta.rs, tree.rs, main.rs.
+Environment: #![no_std] #![no_main] user program, NO heap allocator: only static / stack arrays. Crates available:
+chacha20poly1305 0.10 (default-features=false; use XChaCha20Poly1305, XNonce, Tag, AeadInPlace, KeyInit), pbkdf2 0.12 (hmac), sha2 0.10.
+Never implement crypto primitives. Zeroize secrets with core::ptr::write_volatile loops.
+User API (crate `user`): recv(cap,&mut buf)->Result<Recv{len,cap:Option<u64>,badge},i64> (Err(-11) = empty), send_bytes(cap,&[u8]),
+send_with_grant(cap,&[u8],grant)->Result, yield_now(), shm_create(mem_cap,pages)->Result<u64 handle,i64>, shm_map(cap,vaddr)->Result<u64,i64>,
+rdrand64()->Option<u64>, print(cap,&str), entry!(main).
+
+## Capabilities of the fs process
+h0 FS requests RECV (badge = client identity, set by the kernel), h1 reply to badge 1 (shell), h2 reply to badge 2 (app), h3 log (System Log),
+h4 DISK SEND|GRANT, h5 DISK replies RECV, h6 reply to badge 3 (Text Editor), h7 reply to badge 4 (linuxd), h8 Memory{64 pages}.
+
+## Disk driver protocol (h4 requests, h5 replies)
+At start: shm_create(8, 8) -> handle H; shm_map(H, 0x4000_1C00_0000) = TRANSFER buffer (32 KiB); send [b'B'] granting H; expect [b'O'].
+[b'I'] -> [b'O', sectors u32 LE]. [b'R', lba u32 LE, count u16 LE] reads count (1..=64) sectors into TRANSFER; [b'W', ...] writes from TRANSFER;
+[b'F'] flushes the drive cache. Replies [b'O'] / [b'E']. Poll replies with recv + yield_now, bounded (~2_000_000 polls) -> I/O error.
+Legacy (only for reading the old v2 format): [b'R', lba u32 LE] -> [b'O', 512 bytes].
+
+## On-disk layout v3 (block = 4096 bytes = 8 sectors; block b starts at LBA b*8)
+- Block 0, sector 0: header, PLAINTEXT: magic b"SOSFS3\0\0" | salt[16] | keycheck ciphertext[16] | keycheck tag[16] | total_blocks u32 LE |
+  table_start u32 | table_blocks u32 | bitmap_start u32 | bitmap_blocks u32 | inode_start u32 | inode_blocks u32 | data_start u32.
+  Keycheck exactly as v1/v2: 16 zero bytes encrypted with ChaCha20Poly1305 (not X), nonce [0;12], AAD b"SOSFS1-keycheck".
+  Key = PBKDF2-HMAC-SHA256(passphrase, salt, 100_000, 32 bytes) (same as v2, so the passphrase stays the same after migration).
+- CRYPTO TABLE (plaintext, it only holds public values): blocks [table_start, table_start+table_blocks). Entry for block b = 40 bytes:
+  nonce[24] | tag[16]; 102 entries per table block (bytes 0..4080 used). Entry index = b - bitmap_start (only blocks >= bitmap_start are encrypted).
+- Every block >= bitmap_start is encrypted with XChaCha20Poly1305: fresh random 24-byte nonce (rdrand64) on EVERY write,
+  AAD = b"SOSFS3" || b as u32 LE (binds the block number: blocks cannot be swapped). Write order: data block first, then its table block.
+  A block whose table entry is all zero is "never written" and reads as zeros (no decryption).
+- BITMAP: 1 bit per block (1 = used), blocks [bitmap_start, +bitmap_blocks). Blocks below data_start are always marked used.
+- INODES: 128 bytes each, 32 per block, inode_blocks = 32 (1024 inodes). Inode 0 unused, inode 1 = root "/".
+  Inode: kind u8 (0 free, 1 file, 2 dir) | flags u8 (bit0 READ_ONLY, bit1 NO_READ) | _pad u16 | size u64 | mtime u64 |
+  direct [u32; 12] | indirect u32 | dindirect u32 | reserved to 128. Block pointer 0 = hole (reads as zeros).
+  Indirect blocks hold 1024 u32 pointers. Max file size enforced: 64 MiB.
+- DIRECTORIES are files of 64-byte entries: inode u32 LE | kind u8 | name_len u8 | name[58]. inode 0 = empty slot. No "." / ".." entries stored.
+- Sizing for a disk of S sectors: total_blocks = S/8 (cap 1<<20); table_start=1; table_blocks = ceil((total_blocks - bitmap_start)*40/4080)
+  (compute iteratively); bitmap_start = 1 + table_blocks; bitmap_blocks = ceil(total_blocks/32768); inode_start = bitmap_start + bitmap_blocks;
+  inode_blocks = 32; data_start = inode_start + 32.
+- Caching: the whole bitmap (<= 32 blocks = 128 KiB static) and the inode table (32 blocks = 128 KiB static) are decrypted into memory at unlock;
+  modified bitmap/inode blocks are re-encrypted and written back after each operation (track dirty blocks). Data blocks go through a small
+  write-through cache (8 blocks). After each mutating request: write data, then metadata, then [b'F'] flush.
+
+## Names and paths
+Name: 1..=58 bytes, allowed [A-Za-z0-9 ._-], not "." or "..". Path: up to 255 bytes, components separated by '/', leading '/' optional,
+empty components ignored; any "." or ".." component is rejected (no escaping a root).
+
+## Clients (badge -> root directory and reply cap)
+badge 1 shell -> root "/" (reply h1), badge 2 app -> "/apps/app" (h2), badge 3 Text Editor -> "/home/user" (h6), badge 4 linuxd -> "/home/user" (h7).
+Unknown badge -> request ignored, no reply. A client can never see anything outside its root. Only badge 1 may unlock.
+READ_ONLY inodes reject writes/truncate/remove/rename for everyone; NO_READ inodes reject reads for everyone (stat still works).
+
+## Initial tree (new disk or migration)
+/home/user/{Documents,Downloads,Pictures,Music}, /system (dir), /apps/app (dir), /config (dir).
+/home/user/readme.txt = "Welcome to SecureOS!" (READ_ONLY), /home/user/motd.txt = "Have a secure day." (READ_ONLY),
+/system/secret.txt = "top secret: 42" (READ_ONLY|NO_READ).
+
+## API of the modules written in part 1 (use exactly; do not re-implement them)
+crypto: zeroize, derive_key, keycheck_make, keycheck_ok, random_nonce, seal_block, open_block, open_v2_record.
+store: Disk { init, sectors, read_sectors, write_sectors, flush, legacy_read }, Header { parse(&[u8;512])->Option<Header>, encode()->[u8;512], pub fields: salt:[u8;16], check_ct:[u8;16], check_tag:[u8;16], total_blocks, table_start, table_blocks, bitmap_start, bitmap_blocks, inode_start, inode_blocks, data_start (all u32) } plus pub fn Header::layout(total_blocks: u32, salt, check_ct, check_tag) -> Header (computes the layout fields),
+  Store { pub disk, pub hdr, pub tampered: bool; new(disk, hdr, key:[u8;32]), read_block(b, &mut [u8;4096])->bool, write_block(b, &[u8;4096])->bool, read_plain, write_plain, flush()->bool, wipe_key() }.
+meta: Inode { kind, flags, size, mtime, direct:[u32;12], indirect, dindirect } (Copy, Default), Meta (use `meta::meta()` -> &'static mut Meta accessor) { load(&mut Store)->bool, format(&mut Store)->bool, alloc_block()->Option<u32>, free_block(u32), alloc_inode()->Option<u32>, inode(u32)->Option<Inode>, set_inode(u32,&Inode), free_count()->u32, sync(&mut Store)->bool }.
+Kinds: 1 file, 2 dir. Flags: READ_ONLY = 1, NO_READ = 2.
+tree (part 2): FsError{..} + reason(), valid_name, split_path, lookup, resolve, resolve_parent, read, write, truncate, create, remove, rename, list(cb), mkdir_p — all taking (st:&mut Store, m:&mut Meta, ...), roots are inode numbers.
+
+## YOUR TASK (part 3 of 3): user/src/bin/fs/main.rs — the server. Return the COMPLETE file (it declares `mod crypto; mod store; mod meta; mod tree;`). Do not ask questions. No heap.
+STATE: Locked until a correct unlock. Up to 3 wrong passphrases, then "locked out" until reboot. Requests while locked -> [b'E', "locked"].
+UNLOCK (badge 1 only): [b'U', 0, passphrase 1..=32 bytes]. Read the header sector with disk.read_sectors(0,1).
+  - magic SOSFS3: derive key, verify keycheck, Store::new, Meta::load -> "unlocked: N items" (N = used inodes - 1).
+  - magic SOSFS2 (old format, migrate): derive key with the v2 salt, verify the keycheck (same scheme); read all 16 v2 slots BEFORE writing anything:
+    v2 slot s = 8 sectors at LBA 1 + s*8, record = nonce[24] | tag[16] | ciphertext[4029]; decrypt with crypto::open_v2_record; plaintext record =
+    used u8, name_len u8, name[16], owner u64 LE, mode u8, data_len u16 LE, data[4000]. Keep them in a static array. Then format v3 with the SAME salt and
+    keycheck (so the passphrase is unchanged), build the initial tree, and place every used v2 file: owner 0 readme.txt/motd.txt -> /home/user/<name>
+    READ_ONLY, owner 0 secret.txt -> /system/secret.txt READ_ONLY|NO_READ, owner 1 -> /home/user/<name>, owner 2 -> /apps/app/<name>,
+    owner 3 -> /home/user/Documents/<name>, owner 4 -> /home/user/<name> (skip duplicates of the initial files). Write the v3 header LAST, flush.
+    Reply "unlocked: N items (migrated to v3)". A v2 slot that fails decryption is skipped and logged "[fs] TAMPER DETECTED in v2 slot NN".
+  - no magic: format a new v3 disk (salt from 2x rdrand64; "no rng" if unavailable), initial tree, header last -> "new encrypted disk created".
+  Zeroize the passphrase and temporary key copies. Log tamper detections from store.tampered to h3.
+CLIENTS: badge -> (root path, reply cap, legacy dir): 1 -> ("/", h1, "/home/user"), 2 -> ("/apps/app", h2, "/apps/app"), 3 -> ("/home/user", h6, "/home/user/Documents"),
+  4 -> ("/home/user", h7, "/home/user"). Resolve the root inode per request (mkdir_p at unlock so they exist). Unknown badge: ignore (no reply).
+PATH OPS (path = path_len u8 + bytes, relative to the client's root; replies <= 600 bytes):
+  'S' [S, path] -> [O, kind u8, flags u8, size u64 LE, mtime u64 LE]
+  'M' [M, path] -> mkdir (single level; parent must exist) [O]
+  'G' [G, path, start u32] -> [O, next u32 (0xFFFFFFFF = end), entries: kind u8, size u64, name_len u8, name] packed until the reply is full
+  'Q' [Q, path, offset u64, len u16 (<=560)] -> [O, data]
+  'P' [P, path, flags u8 (bit0 create if missing, bit1 truncate first), offset u64, data (<= 560 - path)] -> [O, written u16]
+  'T' [T, path, size u64] -> [O];  'X' [X, path] -> [O] (file or empty dir);  'N' [N, path, path2] -> [O] (both inside the same client root)
+  Errors -> [b'E', reason]. Every mutating op: then meta.sync, store.flush; an I/O failure -> "io error".
+LEGACY OPS (compatibility, names only, inside the client's legacy dir): L list -> [O, names separated by spaces] (files only, truncated to fit);
+  R read whole file (up to 590 bytes) -> [O, data]; r [r, nl, name, offset u16] -> [O, total u16 (min(size,65535)), chunk up to 500];
+  W [W, nl, name, data<=500] -> create/overwrite (truncate) ; A [A, nl, name, data<=500] -> append (file must exist); D delete. Exactly the v2 reply formats.
+  Access is now by root/legacy dir (no per-file owners); READ_ONLY / NO_READ flags apply.
+Log every denied request to h3 as "[fs] denied badge N: OP path" (keep messages < 120 bytes).

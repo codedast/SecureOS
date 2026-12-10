@@ -1,0 +1,32 @@
+Write the SecureOS security guardian as user/src/bin/guardian.rs. Return the COMPLETE file. #![no_std] #![no_main], NO heap, English text only. End the file with `user::entry!(main);` and define `fn main()` (no attribute macros). Do not ask questions.
+
+ROLE: a rule-based (no AI) security guardian. It only OBSERVES and ALERTS. It has no power to kill, change or grant anything.
+
+CAPABILITY HANDLES:
+  h0: SecurityEvents (read-only kernel security log, read with syscall 27)
+  h1: RECV — reports from the file server (kernel badge 1 = file server; IGNORE messages with any other badge)
+  h2: SEND — alerts to the compositor (shown as on-screen banners)
+  h3: SEND — System Log (plain text lines, use user::send_bytes(3, bytes); keep each message <= 200 bytes)
+USER API (crate user): recv(cap, &mut buf) -> Result<Recv { len: usize, cap: Option<u64>, badge: u64 }, i64> (Err(-11) = no message), send_bytes(cap, &[u8]) -> Result<u64, i64>, yield_now() -> Result<..>.
+
+SYSCALL 27 (write a small fn with core::arch::asm!, `int 0x80`, rax = 27, rdi = 0 (handle h0), rsi = from_seq u64, rdx = pointer to a [u8; 32] buffer; result in rax; mark clobbers like other syscalls: inout("rax"), in("rdi"), in("rsi"), in("rdx"), options(nostack)). Document the unsafe block.
+  Returns 1 and fills the buffer with the OLDEST stored event whose seq >= from_seq, or 0 if none (anything else = error: treat as none).
+  Record: seq u32 LE [0..4] | kind u8 [4] | detail u8 [5] | name_len u8 [6] | pad [7] | pid u32 LE [8..12] | name [12..28] (name_len bytes, clamp to 16).
+  Start with from_seq = 1. After handling an event set from_seq = seq + 1. If the returned seq > from_seq, (seq - from_seq) events were lost: log "[guardian] N older security events were lost\n" and raise a level-1 alert "Some security events were lost (too many at once)".
+  Kinds: 1 CAP_DENIED (detail = syscall number), 2 KILLED_FAULT (detail = CPU vector: 14 page fault, 13 general protection), 3 KILLED_WRONG_SYSCALL (detail 0x80 = Linux program used int 0x80, 0x81 = native program used SYSCALL), 4 SIGNATURE_REFUSED (pid 0, name = program name).
+
+FILE SERVER REPORTS on h1 (badge 1 only): [b'T'] = tampering detected on the encrypted disk; [b'D', client_badge u8, op u8] = a client was denied a file operation. Client names by badge: 1 "Terminal", 2 "Demo app", 3 "Text Editor", 4 "Linux apps", 5 "Files", 6 "Settings", 7 "Login screen", other "Unknown app".
+
+ALERT MESSAGE to h2: [b'!', level u8, text_len u8, text bytes] with level 1 = notice, 2 = warning, 3 = critical; text printable ASCII only, at most 100 bytes (truncate). If send fails just continue.
+Every alert is also logged to h3 as "[guardian] NOTICE|WARNING|CRITICAL: <text>\n".
+
+RULES:
+  - SIGNATURE_REFUSED -> level 2: "Blocked program with invalid signature: <name>"
+  - KILLED_FAULT -> level 2: "Stopped <name> (pid N): memory access violation" (vector 14) or "Stopped <name> (pid N): protection fault" (other)
+  - KILLED_WRONG_SYSCALL -> level 2: "Stopped <name> (pid N): forbidden system call"
+  - CAP_DENIED -> count per pid (table of 16 entries {pid, count, next_alert}; when full, reuse the entry with the smallest count). Alert level 1 when the count reaches 5, then again at 50, 500, 5000 (next_alert *= 10): "<name> (pid N) tried to use permissions it does not have (<count> times)". Below the thresholds only count, do not log each one.
+  - fs [b'T'] -> level 3: "Disk tampering detected: encrypted data was changed outside SecureOS". Do not repeat this alert more than once per 2000 loop iterations (keep a counter); count suppressed ones and include "(xN)" when one is finally sent... simpler: if suppressed just log nothing.
+  - fs [b'D', b, op] -> per-client-badge counter (8 entries). Alert level 1 at 3, then 30, 300...: "<client name> was denied access to files (<count> times)".
+  - <name> is the event name bytes, or "pid N" when name_len is 0; replace non-printable bytes with '?'.
+LOOP: at start log "[guardian] watching kernel security events\n". Then forever: drain up to 32 kernel events, drain up to 32 h1 messages, increment the loop counter, yield_now().
+Number formatting without alloc: write a small fixed buffer writer (struct Line { buf: [u8; 128], len }) with push(&[u8]) and push_num(u64) that silently truncates. No unwrap/expect/panic paths, bounds-check everything.

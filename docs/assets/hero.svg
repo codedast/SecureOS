@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380" role="img" aria-label="SecureOS - a capability-based secure operating system written in Rust">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1033"/>
+      <stop offset="0.55" stop-color="#1a237e"/>
+      <stop offset="1" stop-color="#4a148c"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62a0ea"/>
+      <stop offset="1" stop-color="#3584e4"/>
+    </linearGradient>
+    <linearGradient id="scan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#8ff0bd" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#8ff0bd" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#8ff0bd" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="round"><rect width="1200" height="380" rx="22"/></clipPath>
+    <style>
+      .grid { stroke: #ffffff; stroke-opacity: .05; }
+      .t1 { font: 800 76px 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; fill: #f1f1f4; letter-spacing: 1px; }
+      .t2 { font: 500 25px 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; fill: #c8c9d6; }
+      .chip { font: 600 15px 'Cascadia Code', Consolas, 'Courier New', monospace; fill: #e6e6ee; }
+      .fade1 { opacity: 0; animation: up .9s .2s ease-out forwards; }
+      .fade2 { opacity: 0; animation: up .9s .6s ease-out forwards; }
+      .fade3 { opacity: 0; animation: up .9s 1.0s ease-out forwards; }
+      @keyframes up { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+      .pulse { transform-origin: 1000px 190px; animation: pulse 3s ease-in-out infinite; }
+      @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.04); } }
+      .ring { transform-origin: 1000px 190px; animation: ring 3s ease-out infinite; }
+      .ring2 { transform-origin: 1000px 190px; animation: ring 3s 1.5s ease-out infinite; }
+      @keyframes ring { from { transform: scale(.8); opacity: .7; } to { transform: scale(1.6); opacity: 0; } }
+      .scan { animation: scan 4s linear infinite; }
+      @keyframes scan { from { transform: translateY(-40px); } to { transform: translateY(400px); } }
+      .check { stroke-dasharray: 90; stroke-dashoffset: 90; animation: draw 1s 1.2s ease-out forwards; }
+      @keyframes draw { to { stroke-dashoffset: 0; } }
+      .dot { animation: blink 1.6s ease-in-out infinite; }
+      .dot2 { animation: blink 1.6s .5s ease-in-out infinite; }
+      .dot3 { animation: blink 1.6s 1s ease-in-out infinite; }
+      @keyframes blink { 0%,100% { opacity: .25; } 50% { opacity: 1; } }
+    </style>
+  </defs>
+  <g clip-path="url(#round)">
+    <rect width="1200" height="380" fill="url(#bg)"/>
+    <g class="grid">
+      <path d="M0 60H1200M0 120H1200M0 180H1200M0 240H1200M0 300H1200M0 360H1200"/>
+      <path d="M100 0V380M200 0V380M300 0V380M400 0V380M500 0V380M600 0V380M700 0V380M800 0V380M900 0V380M1000 0V380M1100 0V380"/>
+    </g>
+    <rect class="scan" x="0" y="0" width="1200" height="36" fill="url(#scan)" opacity=".35"/>
+
+    <text x="70" y="150" class="t1 fade1">SecureOS</text>
+    <text x="72" y="196" class="t2 fade2">A capability-based secure operating system, written from scratch in Rust</text>
+    <g class="fade3">
+      <rect x="72" y="232" width="190" height="38" rx="19" fill="#ffffff" fill-opacity=".09" stroke="#ffffff" stroke-opacity=".18"/>
+      <text x="92" y="257" class="chip">microkernel</text>
+      <rect x="276" y="232" width="232" height="38" rx="19" fill="#ffffff" fill-opacity=".09" stroke="#ffffff" stroke-opacity=".18"/>
+      <text x="296" y="257" class="chip">Ed25519 secure boot</text>
+      <rect x="522" y="232" width="244" height="38" rx="19" fill="#ffffff" fill-opacity=".09" stroke="#ffffff" stroke-opacity=".18"/>
+      <text x="542" y="257" class="chip">encrypted storage</text>
+      <rect x="72" y="284" width="250" height="38" rx="19" fill="#ffffff" fill-opacity=".09" stroke="#ffffff" stroke-opacity=".18"/>
+      <text x="92" y="309" class="chip">GNOME-like desktop</text>
+      <rect x="336" y="284" width="196" height="38" rx="19" fill="#ffffff" fill-opacity=".09" stroke="#ffffff" stroke-opacity=".18"/>
+      <text x="356" y="309" class="chip">Linux programs</text>
+      <rect x="546" y="284" width="220" height="38" rx="19" fill="#ffffff" fill-opacity=".09" stroke="#ffffff" stroke-opacity=".18"/>
+      <text x="566" y="309" class="chip">safe AI assistant</text>
+    </g>
+
+    <circle class="ring" cx="1000" cy="190" r="110" fill="none" stroke="#62a0ea" stroke-width="2"/>
+    <circle class="ring2" cx="1000" cy="190" r="110" fill="none" stroke="#8ff0bd" stroke-width="2"/>
+    <g class="pulse">
+      <path d="M1000 82 L1090 116 V190 C1090 248 1052 286 1000 304 C948 286 910 248 910 190 V116 Z" fill="url(#shield)" stroke="#a8ccf5" stroke-width="3"/>
+      <path d="M1000 100 L1074 128 V190 C1074 238 1043 270 1000 286 C957 270 926 238 926 190 V128 Z" fill="#0d1033" fill-opacity=".25"/>
+      <path class="check" d="M960 192 L988 222 L1042 160" fill="none" stroke="#ffffff" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <circle class="dot" cx="940" cy="340" r="5" fill="#8ff0bd"/>
+    <circle class="dot2" cx="1000" cy="340" r="5" fill="#8ff0bd"/>
+    <circle class="dot3" cx="1060" cy="340" r="5" fill="#8ff0bd"/>
+  </g>
+</svg>

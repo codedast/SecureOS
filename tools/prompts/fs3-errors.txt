@@ -1,0 +1,239 @@
+error[E0425]: cannot find function `meta` in module `meta`
+   --> user\src\bin\fs\main.rs:772:19
+    |
+772 |     let m = meta::meta();
+    |                   ^^^^ not found in `meta`
+    |
+note: similarly named static `META` defined here
+error[E0282]: type annotations needed
+   --> user\src\bin\fs\main.rs:662:45
+    |
+662 |         tree::list(st, m, dir, 0, |_, kind, name, _| {
+    |                                             ^^^^
+...
+667 |             if n + separator + name.len() > out.len() {
+error[E0308]: mismatched types
+  --> user\src\bin\fs\store.rs:59:29
+   |
+59 |                 Err(-11) => user::yield_now(),
+   |                             ^^^^^^^^^^^^^^^^^ expected `()`, found `Result<u64, i64>`
+60 |                 _ => break,
+61 |             }
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:692:29
+    |
+692 |             let i = file(m, id)?;
+    |                     ----    ^^ expected `u32`, found `(u32, u8)`
+    |                     |
+    |                     arguments to this function are incorrect
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:700:39
+    |
+700 |             let n = tree::read(st, m, id, offset, &mut out[start..start + limit]).map_err(reason)?;
+    |                     ----------        ^^ expected `u32`, found `(u32, u8)`
+    |                     |
+    |                     arguments to this function are incorrect
+error[E0061]: this function takes 6 arguments but 5 arguments were supplied
+   --> user\src\bin\fs\main.rs:710:39
+    |
+710 |                 None if op == b'W' => tree::create(st, m, dir, name, FILE).map_err(reason)?,
+    |                                       ^^^^^^^^^^^^------------------------ argument #6 of type `u8` is missing
+    |
+note: function defined here
+error[E0308]: `match` arms have incompatible types
+   --> user\src\bin\fs\main.rs:710:39
+    |
+708 |               let id = match id {
+    |  ______________________-
+709 | |                 Some(id) => id,
+    | |                             -- this is found to be of type `(u32, u8)`
+error[E0308]: `?` operator has incompatible types
+   --> user\src\bin\fs\main.rs:725:30
+    |
+725 |             writable(file(m, id.ok_or("not found")?)?)?;
+    |                              ^^^^^^^^^^^^^^^^^^^^^^ expected `u32`, found `(u32, u8)`
+    |
+    = note: `?` operator cannot convert from `(u32, u8)` to `u32`
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:555:17
+    |
+555 |             let (dir, name) = tree::resolve_parent(st, m, root, path).map_err(reason)?;
+    |                 ^^^^^^^^^^^   -------------------------------------------------------- this expression has type `(u32, usize, usize)`
+    |                 |
+    |                 expected a tuple with 3 elements, found one with 2 elements
+error[E0061]: this function takes 6 arguments but 5 arguments were supplied
+   --> user\src\bin\fs\main.rs:556:13
+    |
+556 |             tree::create(st, m, dir, name, DIR).map_err(reason)?;
+    |             ^^^^^^^^^^^^----------------------- argument #6 of type `u8` is missing
+    |
+note: function defined here
+error[E0308]: `if` and `else` have incompatible types
+   --> user\src\bin\fs\main.rs:571:17
+    |
+565 |                let next = if start == END {
+    |  _________________________-
+566 | |                  if get_inode(m, id)?.kind != DIR {
+567 | |                      return Err("not a directory");
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:607:17
+    |
+607 |             let (dir, name) = tree::resolve_parent(st, m, root, path).map_err(reason)?;
+    |                 ^^^^^^^^^^^   -------------------------------------------------------- this expression has type `(u32, usize, usize)`
+    |                 |
+    |                 expected a tuple with 3 elements, found one with 2 elements
+error[E0061]: this function takes 6 arguments but 5 arguments were supplied
+   --> user\src\bin\fs\main.rs:611:21
+    |
+611 |                     tree::create(st, m, dir, name, FILE).map_err(reason)?
+    |                     ^^^^^^^^^^^^------------------------ argument #6 of type `u8` is missing
+    |
+note: function defined here
+error[E0308]: `match` arms have incompatible types
+   --> user\src\bin\fs\main.rs:611:21
+    |
+608 |               let id = match tree::lookup(st, m, dir, name).map_err(reason)? {
+    |  ______________________-
+609 | |                 Some(id) => id,
+    | |                             -- this is found to be of type `(u32, u8)`
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:634:17
+    |
+634 |             let (dir, name) = tree::resolve_parent(st, m, root, path).map_err(reason)?;
+    |                 ^^^^^^^^^^^   -------------------------------------------------------- this expression has type `(u32, usize, usize)`
+    |                 |
+    |                 expected a tuple with 3 elements, found one with 2 elements
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:641:17
+    |
+641 |             let (src, old_name) = tree::resolve_parent(st, m, root, path).map_err(reason)?;
+    |                 ^^^^^^^^^^^^^^^   -------------------------------------------------------- this expression has type `(u32, usize, usize)`
+    |                 |
+    |                 expected a tuple with 3 elements, found one with 2 elements
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:642:17
+    |
+642 |             let (dst, new_name) = tree::resolve_parent(st, m, root, new_path).map_err(reason)?;
+    |                 ^^^^^^^^^^^^^^^   ------------------------------------------------------------ this expression has type `(u32, usize, usize)`
+    |                 |
+    |                 expected a tuple with 3 elements, found one with 2 elements
+error[E0061]: this method takes 2 arguments but 3 arguments were supplied
+   --> user\src\bin\fs\main.rs:421:20
+    |
+421 |         if st.disk.write_sectors(b * 8, 8, &zeros).into_option().is_none() {
+    |                    ^^^^^^^^^^^^^        - unexpected argument #2 of type `{integer}`
+    |
+note: method defined here
+error[E0599]: no method named `format` found for mutable reference `&mut Meta` in the current scope
+   --> user\src\bin\fs\main.rs:425:11
+    |
+425 |     if !m.format(st) {
+    |           ^^^^^^ this is an associated function, not a method
+    |
+    = note: found the following associated functions; to be used as methods, functions must have a `self` parameter
+error[E0061]: this method takes 2 arguments but 3 arguments were supplied
+   --> user\src\bin\fs\main.rs:437:16
+    |
+437 |     if st.disk.write_sectors(0, 1, &header).into_option().is_none() || !st.flush() {
+    |                ^^^^^^^^^^^^^    - unexpected argument #2 of type `{integer}`
+    |
+note: method defined here
+error[E0061]: this function takes 3 arguments but 2 arguments were supplied
+   --> user\src\bin\fs\main.rs:470:23
+    |
+470 |     let mut key = Key(crypto::derive_key(pass, &salt));
+    |                       ^^^^^^^^^^^^^^^^^^------------- argument #3 of type `&mut [u8; 32]` is missing
+    |
+note: function defined here
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:470:23
+    |
+470 |     let mut key = Key(crypto::derive_key(pass, &salt));
+    |                   --- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `[u8; 32]`, found `()`
+    |                   |
+    |                   arguments to this struct are incorrect
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:478:9
+    |
+478 |         (ct, tag) = crypto::keycheck_make(&key.0);
+    |         ^^^^^^^^^   ----------------------------- this expression has type `Option<([u8; 16], [u8; 16])>`
+    |         |
+    |         expected `Option<([u8; 16], [u8; 16])>`, found `(_, _)`
+error[E0599]: no method named `load` found for mutable reference `&mut Meta` in the current scope
+   --> user\src\bin\fs\main.rs:508:15
+    |
+508 |         if !m.load(&mut st) {
+    |               ^^^^ this is an associated function, not a method
+    |
+    = note: found the following associated functions; to be used as methods, functions must have a `self` parameter
+error[E0599]: no associated function or constant named `layout` found for struct `Header` in the current scope
+   --> user\src\bin\fs\main.rs:411:21
+    |
+411 |     let h = Header::layout(total, salt, ct, tag);
+    |                     ^^^^^^ associated function or constant not found in `Header`
+    |
+   ::: user\src\bin\fs\store.rs:164:1
+error[E0061]: this function takes 6 arguments but 5 arguments were supplied
+   --> user\src\bin\fs\main.rs:341:22
+    |
+341 |             let id = tree::create(st, m, dir, name, FILE).map_err(reason)?;
+    |                      ^^^^^^^^^^^^------------------------ argument #6 of type `u8` is missing
+    |
+note: function defined here
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:303:45
+    |
+303 |             if !crypto::open_v2_record(key, slot as u32, &nonce, &tag, record) {
+    |                 ----------------------      ^^^^^^^^^^^ expected `usize`, found `u32`
+    |                 |
+    |                 arguments to this function are incorrect
+error[E0308]: mismatched types
+   --> user\src\bin\fs\main.rs:247:13
+    |
+247 |         let (dir, name) = tree::resolve_parent(st, m, 1, path).map_err(reason)?;
+    |             ^^^^^^^^^^^   ----------------------------------------------------- this expression has type `(u32, usize, usize)`
+    |             |
+    |             expected a tuple with 3 elements, found one with 2 elements
+error[E0061]: this function takes 6 arguments but 5 arguments were supplied
+   --> user\src\bin\fs\main.rs:248:18
+    |
+248 |         let id = tree::create(st, m, dir, name, FILE).map_err(reason)?;
+    |                  ^^^^^^^^^^^^------------------------ argument #6 of type `u8` is missing
+    |
+note: function defined here
+error[E0689]: can't call method `saturating_sub` on ambiguous numeric type `{integer}`
+   --> user\src\bin\fs\main.rs:177:22
+    |
+177 |     n += number(used.saturating_sub(1), &mut out[n..]);
+    |                      ^^^^^^^^^^^^^^
+    |
+help: you must specify a type for this binding, like `i32`
+error[E0599]: no associated function or constant named `default` found for struct `Inode` in the current scope
+   --> user\src\bin\fs\tree.rs:597:47
+    |
+597 |     let mut i = Inode { kind, flags, ..Inode::default() };
+    |                                               ^^^^^^^ associated function or constant not found in `Inode`
+    |
+   ::: user\src\bin\fs\meta.rs:15:1
+error[E0599]: no associated function or constant named `default` found for struct `Inode` in the current scope
+   --> user\src\bin\fs\tree.rs:602:38
+    |
+602 |             m.set_inode(ino, &Inode::default());
+    |                                      ^^^^^^^ associated function or constant not found in `Inode`
+    |
+   ::: user\src\bin\fs\meta.rs:15:1
+error[E0308]: mismatched types
+  --> user\src\bin\fs\main.rs:92:5
+   |
+91 | fn reason(e: tree::FsError) -> &'static str {
+   |                                ------------ expected `&'static str` because of return type
+92 |     e.reason()
+   |     ^^^^^^^^^^ expected `&str`, found `&[u8]`
+error[E0599]: no associated function or constant named `default` found for struct `Inode` in the current scope
+   --> user\src\bin\fs\tree.rs:643:34
+    |
+643 |     m.set_inode(hit.ino, &Inode::default());
+    |                                  ^^^^^^^ associated function or constant not found in `Inode`
+    |
+   ::: user\src\bin\fs\meta.rs:15:1
+error: could not compile `user` (bin "fs") due to 34 previous errors; 1 warning emitted

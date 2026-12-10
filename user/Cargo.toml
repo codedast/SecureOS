@@ -1,0 +1,84 @@
+[package]
+name = "user"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "display"
+path = "src/bin/display.rs"
+
+[[bin]]
+name = "kbd"
+path = "src/bin/kbd.rs"
+
+[[bin]]
+name = "input"
+path = "src/bin/input.rs"
+
+[[bin]]
+name = "vboxmouse"
+path = "src/bin/vboxmouse.rs"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+
+[[bin]]
+name = "buggy"
+path = "src/bin/buggy.rs"
+
+[[bin]]
+name = "fs"
+path = "src/bin/fs/main.rs"
+
+[[bin]]
+name = "shell"
+path = "src/bin/shell.rs"
+
+[[bin]]
+name = "app"
+path = "src/bin/app.rs"
+
+[[bin]]
+name = "disk"
+path = "src/bin/disk.rs"
+
+[[bin]]
+name = "sysfuzz"
+path = "src/bin/sysfuzz.rs"
+
+[[bin]]
+name = "net"
+path = "src/bin/net.rs"
+
+[[bin]]
+name = "compositor"
+path = "src/bin/compositor.rs"
+
+[[bin]]
+name = "texteditor"
+path = "src/bin/texteditor.rs"
+
+[[bin]]
+name = "linuxd"
+path = "src/bin/linuxd.rs"
+
+[[bin]]
+name = "files"
+path = "src/bin/files.rs"
+
+[[bin]]
+name = "settings"
+path = "src/bin/settings.rs"
+
+[dependencies]
+chacha20poly1305 = { version = "0.10", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = { version = "0.10", default-features = false }
+noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "bold", "size_16", "size_20", "unicode-basic-latin", "unicode-specials"] }
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,280 @@
+Phase 11a of SecureOS: upgrade the encrypted file server user/src/bin/fs.rs (full current source below) to on-disk format v2 with files up to 4000 bytes. Return the COMPLETE file. Do not ask questions. Crypto ONLY via the existing crates/usage in the file (XChaCha20Poly1305 with random 24-byte nonces from rdrand64, PBKDF2-HMAC-SHA256 100_000 iterations); never implement primitives.
+
+ON-DISK FORMAT v2
+- Sector 0 header: magic b"SOSFS2\0\0", salt[16], keycheck ciphertext[16], keycheck tag[16] (same keycheck scheme as v1, AAD b"SOSFS1-keycheck" kept so the key check is unchanged).
+- 16 slots; slot s occupies 8 sectors starting at LBA 1 + s*8 (4096 bytes): nonce[24] | tag[16] | ciphertext[RECORD_V2]. RECORD_V2 plaintext = used u8, name_len u8, name[16], owner u64 LE, mode u8, data_len u16 LE, data[4000]  (= 4029 bytes). AAD = b"SOSFS2" || slot u32 LE. Fresh random nonce per write. Writing a slot = 8 disk writes (sector by sector; the disk protocol is unchanged: [b'W', lba u32 LE, 512 bytes] / [b'R', lba u32 LE] with replies on h5). If any write fails return "io error" and keep memory unchanged.
+- MIGRATION: if sector 0 has magic b"SOSFS1\0\0" (v1), unlocking with the correct passphrase (verified with the v1 keycheck) decrypts the 16 v1 slots exactly as the current code does (v1 slot = sector 1+s: nonce[24] | ciphertext[76] | tag[16], AAD b"SOSFS1"||slot), keeps their files, then writes all 16 slots in v2 format and finally rewrites sector 0 with the v2 magic (same salt and keycheck). Order matters: write the v2 slots first, the header last. Reply "unlocked: K files (migrated to v2)". Note: v1 slot 0 is LBA 1 which overlaps v2 slot 0 (LBAs 1..8): therefore decrypt ALL v1 slots into memory before writing anything.
+- New disks are created directly in v2.
+- File size limit 4000 bytes; names unchanged (<=16, [a-z0-9._-]).
+
+PROTOCOL (one request, one reply, <= 600 bytes each). Keep every existing op and its reply format working exactly (U unlock, L list, R read, W write, D delete) so the shell keeps working; R now returns up to 590 bytes of data. New ops:
+- b'r' chunked read: [b'r', name_len, name, offset u16 LE] -> [b'O', total_len u16 LE, chunk (up to 500 bytes starting at offset)] or [b'E', reason].
+- b'A' append: [b'A', name_len, name, data (<=500)] -> appends to an existing file the caller OWNS (else "denied"/"not found"); if the result exceeds 4000 bytes -> "too large". Persist like W.
+- W (replace) keeps its semantics: create (owner = caller badge, private) or overwrite own file; data up to 500 bytes now (was 48).
+ACCESS / ROUTING: add badge 3 = Text Editor. Replies: badge 1 -> h1, badge 2 -> h2, badge 3 -> h6 (new cap: EDITOR_REPLY SEND). Only badge 1 may unlock. Same access rules as now (owner or OTHERS_READ for reads; only owner writes/appends/deletes; system files immutable). Log denials to h3 as now. Requests while locked -> "locked".
+Keep zeroization of passphrase/key material and the tamper detection message per slot ("[fs] TAMPER DETECTED in slot NN").
+Current file:
+```rust
+#![no_std]
+#![no_main]
+
+use chacha20poly1305::{
+    aead::{AeadInPlace, KeyInit},
+    ChaCha20Poly1305, Nonce, Tag, XChaCha20Poly1305, XNonce,
+};
+use pbkdf2::pbkdf2_hmac;
+use sha2::Sha256;
+use user::{entry, port_in, print, rdrand64, recv_blocking, send_bytes, yield_now};
+
+const N: usize = 16;
+const RECORD: usize = 76;
+// Record sector layout: random nonce[24] | ciphertext[76] | tag[16].
+const NONCE_LEN: usize = 24;
+const MAGIC: &[u8; 8] = b"SOSFS1\0\0";
+
+#[derive(Clone, Copy)]
+struct File {
+    used: bool, name: [u8; 16], name_len: usize, data: [u8; 48], data_len: usize, owner: u64, mode: u8,
+}
+impl File {
+    const EMPTY: Self = Self { used: false, name: [0;16], name_len: 0, data: [0;48], data_len: 0, owner: 0, mode: 0 };
+}
+static mut FILES: [File; N] = [File::EMPTY; N];
+static mut KEY: [u8; 32] = [0; 32];
+static mut UNLOCKED: bool = false;
+static mut BAD: u8 = 0;
+
+fn zeroize(bytes: &mut [u8]) {
+    for b in bytes {
+        // SAFETY: The pointer is valid, uniquely borrowed, and volatile prevents elision.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+}
+fn disk(op: u8, lba: u32, data: Option<&[u8;512]>, out: &mut [u8;512]) -> bool {
+    let mut req = [0u8;517];
+    req[0] = op;
+    req[1..5].copy_from_slice(&lba.to_le_bytes());
+    let len = if let Some(d) = data { req[5..].copy_from_slice(d); 517 } else { 5 };
+    if send_bytes(4, &req[..len]).is_err() { return false; }
+    let mut reply = [0u8;513];
+    loop {
+        match user::recv(5, &mut reply) {
+            Ok(m) if m.len != 0 => {
+                if reply[0] != b'O' { return false; }
+                if op == b'R' && m.len == 513 { out.copy_from_slice(&reply[1..]); }
+                return op != b'R' || m.len == 513;
+            }
+            _ => { let _ = yield_now(); }
+        }
+    }
+}
+fn derive(pass: &[u8], salt: &[u8;16], key: &mut [u8;32]) {
+    pbkdf2_hmac::<Sha256>(pass, salt, 100_000, key);
+}
+/// Fresh random 24-byte nonce per write. With XChaCha20 a random nonce never
+/// realistically repeats, even if an attacker rolls the disk back.
+fn random_nonce() -> Option<[u8; NONCE_LEN]> {
+    let mut n = [0u8; NONCE_LEN];
+    for chunk in n.chunks_mut(8) {
+        chunk.copy_from_slice(&rdrand64()?.to_le_bytes());
+    }
+    Some(n)
+}
+fn aad(slot: usize) -> [u8;10] {
+    let mut a = [0;10];
+    a[..6].copy_from_slice(b"SOSFS1");
+    a[6..].copy_from_slice(&(slot as u32).to_le_bytes());
+    a
+}
+fn encode(file: &File) -> [u8;76] {
+    let mut b = [0;76];
+    b[0] = u8::from(file.used); b[1] = file.name_len as u8;
+    b[2..18].copy_from_slice(&file.name); b[18] = file.data_len as u8;
+    b[19..67].copy_from_slice(&file.data); b[67..75].copy_from_slice(&file.owner.to_le_bytes());
+    b[75] = file.mode;
+    b
+}
+fn decode(b: &[u8;76]) -> Option<File> {
+    if b[0] > 1 || b[1] > 16 || b[18] > 48 { return None; }
+    Some(File {
+        used: b[0] == 1, name_len: b[1] as usize, data_len: b[18] as usize,
+        name: b[2..18].try_into().ok()?, data: b[19..67].try_into().ok()?,
+        owner: u64::from_le_bytes(b[67..75].try_into().ok()?), mode: b[75],
+    })
+}
+fn encrypt(slot: usize, n: &[u8; NONCE_LEN], plain: &mut [u8;76], tag: &mut [u8;16]) -> bool {
+    // SAFETY: KEY is private to this single-threaded process.
+    let cipher = XChaCha20Poly1305::new_from_slice(unsafe { &*core::ptr::addr_of!(KEY) }).ok();
+    let Some(cipher) = cipher else { return false };
+    let a = aad(slot);
+    match cipher.encrypt_in_place_detached(XNonce::from_slice(n), &a, plain) {
+        Ok(t) => { tag.copy_from_slice(&t); true }, Err(_) => false
+    }
+}
+fn decrypt(slot: usize, n: &[u8; NONCE_LEN], plain: &mut [u8;76], tag: &[u8;16]) -> bool {
+    // SAFETY: KEY is private to this single-threaded process.
+    let cipher = XChaCha20Poly1305::new_from_slice(unsafe { &*core::ptr::addr_of!(KEY) }).ok();
+    let Some(cipher) = cipher else { return false };
+    let a = aad(slot);
+    cipher.decrypt_in_place_detached(XNonce::from_slice(n), &a, plain, Tag::from_slice(tag)).is_ok()
+}
+fn save(slot: usize, file: &File) -> bool {
+    // SAFETY: The filesystem process exclusively owns these static arrays.
+    unsafe {
+        let Some(n) = random_nonce() else { return false };
+        let mut plain = encode(file); let mut tag = [0;16];
+        if !encrypt(slot, &n, &mut plain, &mut tag) { zeroize(&mut plain); return false; }
+        let mut sector = [0;512];
+        sector[..NONCE_LEN].copy_from_slice(&n);
+        sector[NONCE_LEN..NONCE_LEN + RECORD].copy_from_slice(&plain);
+        sector[NONCE_LEN + RECORD..NONCE_LEN + RECORD + 16].copy_from_slice(&tag);
+        let ok = disk(b'W', slot as u32 + 1, Some(&sector), &mut [0;512]);
+        zeroize(&mut plain);
+        ok
+    }
+}
+fn empty_disk() {
+    for slot in 0..N { let _ = save(slot, &File::EMPTY); }
+}
+fn make_header(pass: &[u8], salt: &[u8;16]) -> bool {
+    let mut key = [0;32]; derive(pass, salt, &mut key);
+    // SAFETY: KEY is exclusively owned by this filesystem process.
+    unsafe { KEY.copy_from_slice(&key); }
+    let cipher = match ChaCha20Poly1305::new_from_slice(&key) { Ok(c) => c, Err(_) => { zeroize(&mut key); return false; } };
+    let mut zero = [0u8;16]; let nonce = [0u8;12];
+    let tag = match cipher.encrypt_in_place_detached(Nonce::from_slice(&nonce), b"SOSFS1-keycheck", &mut zero) {
+        Ok(t) => t, Err(_) => { zeroize(&mut key); return false; }
+    };
+    let mut header = [0u8;512];
+    header[..8].copy_from_slice(MAGIC); header[8..24].copy_from_slice(salt);
+    header[24..40].copy_from_slice(&zero); header[40..56].copy_from_slice(&tag);
+    zeroize(&mut key);
+    disk(b'W', 0, Some(&header), &mut [0;512])
+}
+fn unlock(pass: &mut [u8], reply: &mut [u8;600]) -> usize {
+    // SAFETY: This process exclusively owns the filesystem state.
+    unsafe {
+        if BAD >= 3 { return text_reply(reply, b"E", b"locked out"); }
+        let mut header = [0u8;512];
+        if !disk(b'R', 0, None, &mut header) { return text_reply(reply, b"E", b"io error"); }
+        if &header[..8] != MAGIC {
+            let Some(rng) = rdrand64() else { zeroize(pass); return text_reply(reply,b"E",b"no rng"); };
+            let mut salt = [0u8;16]; salt[..8].copy_from_slice(&rng.to_le_bytes());
+            let Some(rng2) = rdrand64() else { zeroize(pass); return text_reply(reply,b"E",b"no rng"); };
+            salt[8..].copy_from_slice(&rng2.to_le_bytes());
+            if !make_header(pass, &salt) { zeroize(pass); return text_reply(reply,b"E",b"io error"); }
+            FILES = [File::EMPTY; N];
+            let init: [(&[u8], &[u8], u8);3] = [
+                (b"readme.txt",b"Welcome to SecureOS!",1),
+                (b"secret.txt",b"top secret: 42",0),
+                (b"motd.txt",b"Have a secure day.",1),
+            ];
+            for (i,(name,data,mode)) in init.iter().enumerate() {
+                let mut f = File::EMPTY; f.used=true; f.name[..name.len()].copy_from_slice(name);
+                f.name_len=name.len(); f.data[..data.len()].copy_from_slice(data); f.data_len=data.len(); f.mode=*mode;
+                if !save(i,&f) { zeroize(pass); return text_reply(reply,b"E",b"io error"); }
+                FILES[i]=f;
+            }
+            for i in 3..N { if !save(i,&File::EMPTY) { zeroize(pass); return text_reply(reply,b"E",b"io error"); } }
+            UNLOCKED=true; zeroize(pass);
+            return text_reply(reply,b"O",b"new encrypted disk created");
+        }
+        let salt: [u8;16] = match header[8..24].try_into() { Ok(v)=>v,Err(_)=>return text_reply(reply,b"E",b"io error") };
+        let mut key=[0;32]; derive(pass,&salt,&mut key);
+        let cipher=match ChaCha20Poly1305::new_from_slice(&key){Ok(c)=>c,Err(_)=>{zeroize(&mut key);zeroize(pass);return text_reply(reply,b"E",b"wrong passphrase")}};
+        let mut check:[u8;16]=match header[24..40].try_into(){Ok(v)=>v,Err(_)=>[0;16]};
+        let tag:[u8;16]=match header[40..56].try_into(){Ok(v)=>v,Err(_)=>[0;16]};
+        let good=cipher.decrypt_in_place_detached(Nonce::from_slice(&[0u8;12]),b"SOSFS1-keycheck",&mut check,Tag::from_slice(&tag)).is_ok() && check == [0;16];
+        zeroize(&mut check);
+        if !good { BAD=BAD.saturating_add(1); zeroize(&mut key); zeroize(pass); return text_reply(reply,b"E",if BAD>=3{b"locked out"}else{b"wrong passphrase"}); }
+        KEY.copy_from_slice(&key); zeroize(&mut key); zeroize(pass);
+        let mut count=0;
+        for i in 0..N {
+            let mut sector=[0;512];
+            if !disk(b'R',i as u32+1,None,&mut sector) { FILES[i]=File::EMPTY; continue; }
+            let n:[u8;NONCE_LEN]=sector[..NONCE_LEN].try_into().unwrap_or([0;NONCE_LEN]);
+            let mut plain:[u8;76]=sector[NONCE_LEN..NONCE_LEN+RECORD].try_into().unwrap_or([0;76]);
+            let tag:[u8;16]=sector[NONCE_LEN+RECORD..NONCE_LEN+RECORD+16].try_into().unwrap_or([0;16]);
+            if decrypt(i,&n,&mut plain,&tag) {
+                if let Some(file)=decode(&plain) { FILES[i]=file; if file.used { count+=1; } }
+            } else {
+                FILES[i]=File::EMPTY;
+                let mut msg=[0u8;48]; let prefix=b"[fs] TAMPER DETECTED in slot ";
+                msg[..prefix.len()].copy_from_slice(prefix);
+                let n=prefix.len(); msg[n]=b'0'+(i as u8/10); msg[n+1]=b'0'+(i as u8%10); msg[n+2]=b'\n';
+                let _=print(3,core::str::from_utf8(&msg[..n+3]).unwrap_or(""));
+            }
+            zeroize(&mut plain);
+        }
+        UNLOCKED=true;
+        let mut message=[0u8;32]; let p=b"unlocked: "; message[..10].copy_from_slice(p);
+        let mut n=10;
+        if count>=10 { message[n]=b'0'+(count/10) as u8; n+=1; }
+        message[n]=b'0'+(count%10) as u8; n+=1; message[n..n+6].copy_from_slice(b" files");
+        text_reply(reply,b"O",&message[..n+6])
+    }
+}
+
+
+fn text_reply(out:&mut [u8;600],kind:&[u8],text:&[u8])->usize {
+    out[0]=kind[0]; out[1..1+text.len()].copy_from_slice(text); text.len()+1
+}
+fn valid_name(n:&[u8])->bool { !n.is_empty() && n.len()<=16 && n.iter().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(*b,b'.'|b'_'|b'-')) }
+
+fn main() {
+    let mut req=[0u8;600]; let mut out=[0u8;600];
+    loop {
+        let m=recv_blocking(0,&mut req);
+        let badge=m.badge;
+        let Some(&op)=req.first() else {continue};
+        let route=if badge==1 {1} else {2};
+        if op==b'U' {
+            if badge!=1 { let _=print(3,"[fs] denied unlock badge\n"); let n=text_reply(&mut out,b"E",b"denied"); let _=send_bytes(route,&out[..n]); continue; }
+            if m.len<2 || m.len>33 || req[1]!=0 { let n=text_reply(&mut out,b"E",b"bad request"); let _=send_bytes(route,&out[..n]); continue; }
+            let n=unlock(&mut req[2..m.len],&mut out);
+            let _=send_bytes(route,&out[..n]); continue;
+        }
+        // SAFETY: Filesystem state is private to this process.
+        unsafe {
+            if !UNLOCKED { let n=text_reply(&mut out,b"E",b"locked"); let _=send_bytes(route,&out[..n]); continue; }
+        }
+        if badge!=1&&badge!=2 {continue}
+        if m.len<2 {let n=text_reply(&mut out,b"E",b"bad request");let _=send_bytes(route,&out[..n]);continue}
+        let nl=req[1] as usize;
+        if 2+nl>m.len {let n=text_reply(&mut out,b"E",b"bad request");let _=send_bytes(route,&out[..n]);continue}
+        let name=&req[2..2+nl]; let data=&req[2+nl..m.len];
+        if op!=b'L'&&!valid_name(name){let n=text_reply(&mut out,b"E",b"bad request");let _=send_bytes(route,&out[..n]);continue}
+        // SAFETY: Filesystem state is private to this process; updates are persisted before publishing.
+        unsafe {
+            let mut n=0;
+            match op {
+                b'L'=>{out[0]=b'O';n=1;for f in FILES.iter(){if f.used {if n>1 {out[n]=b' ';n+=1} out[n..n+f.name_len].copy_from_slice(&f.name[..f.name_len]);n+=f.name_len}}}
+                b'R'=>match FILES.iter().position(|f|f.used&&f.name_len==nl&&&f.name[..nl]==name) {
+                    None=>{n=text_reply(&mut out,b"E",b"not found");},
+                    Some(i) if FILES[i].owner!=badge&&FILES[i].mode&1==0=>{n=text_reply(&mut out,b"E",b"denied");},
+                    Some(i)=>{out[0]=b'O';out[1..1+FILES[i].data_len].copy_from_slice(&FILES[i].data[..FILES[i].data_len]);n=1+FILES[i].data_len;}
+                },
+                b'W'=> {
+                    if data.len()>48 {n=text_reply(&mut out,b"E",b"bad request");}
+                    else {
+                        let found=FILES.iter().position(|f|f.used&&f.name_len==nl&&&f.name[..nl]==name);
+                        let idx=found.or_else(||FILES.iter().position(|f|!f.used));
+                        if let Some(i)=idx {
+                            if found.is_some()&&FILES[i].owner!=badge {n=text_reply(&mut out,b"E",b"denied");}
+                            else {let mut f=if found.is_some(){FILES[i]}else{File::EMPTY}; f.used=true;f.name=[0;16];f.name[..nl].copy_from_slice(name);f.name_len=nl;f.data=[0;48];f.data[..data.len()].copy_from_slice(data);f.data_len=data.len();if found.is_none(){f.owner=badge} if save(i,&f){FILES[i]=f;n=text_reply(&mut out,b"O",b"")}else{n=text_reply(&mut out,b"E",b"io error")}}
+                        } else {n=text_reply(&mut out,b"E",b"full")}
+                    }
+                },
+                b'D'=>match FILES.iter().position(|f|f.used&&f.name_len==nl&&&f.name[..nl]==name) {
+                    None=>n=text_reply(&mut out,b"E",b"not found"),
+                    Some(i) if FILES[i].owner!=badge=>n=text_reply(&mut out,b"E",b"denied"),
+                    Some(i)=>if save(i,&File::EMPTY){FILES[i]=File::EMPTY;n=text_reply(&mut out,b"O",b"")}else{n=text_reply(&mut out,b"E",b"io error")}
+                },
+                _=>n=text_reply(&mut out,b"E",b"bad request"),
+            }
+            let _=send_bytes(route,&out[..n]);
+        }
+    }
+}
+entry!(main);
+```

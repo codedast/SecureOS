@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-label="SecureOS architecture: a small kernel; drivers, file system, desktop and apps are isolated user programs that talk only through capability-checked messages">
+  <defs>
+    <style>
+      .bg { fill: #14151c; }
+      .h { font: 700 22px 'Segoe UI', Arial, sans-serif; fill: #f1f1f4; }
+      .lbl { font: 600 15px 'Segoe UI', Arial, sans-serif; fill: #f1f1f4; }
+      .sub { font: 400 12.5px 'Segoe UI', Arial, sans-serif; fill: #a9aab8; }
+      .tag { font: 600 12px 'Cascadia Code', Consolas, monospace; fill: #8ff0bd; }
+      .box { fill: #23242e; stroke: #3d3f4f; stroke-width: 1.5; }
+      .app { fill: #1d2a44; stroke: #3584e4; stroke-width: 1.5; }
+      .svc { fill: #24302a; stroke: #33d17a; stroke-width: 1.5; }
+      .drv { fill: #3a2a1d; stroke: #e5a50a; stroke-width: 1.5; }
+      .sec { fill: #3a1d24; stroke: #e01b24; stroke-width: 1.5; }
+      .kernel { fill: #2a1d3a; stroke: #9141ac; stroke-width: 2; }
+      .wire { stroke: #4a4c5e; stroke-width: 2; fill: none; stroke-dasharray: 5 6; }
+      .wire-anim { animation: flow 1.2s linear infinite; }
+      @keyframes flow { to { stroke-dashoffset: -22; } }
+      .glow { animation: glow 2.4s ease-in-out infinite; }
+      @keyframes glow { 0%,100% { stroke-opacity: .55; } 50% { stroke-opacity: 1; } }
+      .block { animation: block 4s ease-in-out infinite; }
+      @keyframes block { 0%,55% { opacity: 0; } 65%,90% { opacity: 1; } 100% { opacity: 0; } }
+    </style>
+  </defs>
+  <rect class="bg" width="1200" height="560" rx="20"/>
+  <text x="40" y="48" class="h">How SecureOS is built</text>
+  <text x="40" y="74" class="sub">Every box is a separate program with only the permissions (capabilities) it needs. Moving dots = messages checked by the kernel.</text>
+
+  <!-- ring 3: apps -->
+  <text x="40" y="118" class="tag">USER SPACE - apps</text>
+  <rect class="box app" x="40" y="130" width="165" height="62" rx="12"/><text x="58" y="158" class="lbl">Text Editor</text><text x="58" y="178" class="sub">one file via portal</text>
+  <rect class="box app" x="220" y="130" width="165" height="62" rx="12"/><text x="238" y="158" class="lbl">Files</text><text x="238" y="178" class="sub">/home/user only</text>
+  <rect class="box app" x="400" y="130" width="165" height="62" rx="12"/><text x="418" y="158" class="lbl">Settings</text><text x="418" y="178" class="sub">/config + read-only info</text>
+  <rect class="box app" x="580" y="130" width="165" height="62" rx="12"/><text x="598" y="158" class="lbl">AI Assistant</text><text x="598" y="178" class="sub">no files, Ollama only</text>
+  <rect class="box app" x="760" y="130" width="185" height="62" rx="12"/><text x="778" y="158" class="lbl">Linux programs</text><text x="778" y="178" class="sub">supervised by linuxd</text>
+  <rect class="box sec" x="960" y="130" width="200" height="62" rx="12"/><text x="978" y="158" class="lbl">Security guardian</text><text x="978" y="178" class="sub">observes, alerts, never acts</text>
+
+  <!-- services -->
+  <text x="40" y="236" class="tag">USER SPACE - services</text>
+  <rect class="box svc" x="40" y="248" width="300" height="70" rx="12"/><text x="58" y="278" class="lbl">Compositor (desktop)</text><text x="58" y="299" class="sub">login screen, permission dialogs, alerts</text>
+  <rect class="box svc" x="360" y="248" width="300" height="70" rx="12"/><text x="378" y="278" class="lbl">File server (fs v3)</text><text x="378" y="299" class="sub">XChaCha20-Poly1305 per 4 KB block</text>
+  <rect class="box svc" x="680" y="248" width="230" height="70" rx="12"/><text x="698" y="278" class="lbl">Network (TCP/IP)</text><text x="698" y="299" class="sub">per-app firewall</text>
+  <rect class="box svc" x="930" y="248" width="230" height="70" rx="12"/><text x="948" y="278" class="lbl">Shell</text><text x="948" y="299" class="sub">Terminal</text>
+
+  <!-- drivers -->
+  <text x="40" y="362" class="tag">USER SPACE - drivers</text>
+  <rect class="box drv" x="40" y="374" width="270" height="52" rx="12"/><text x="58" y="406" class="lbl">Keyboard / mouse</text>
+  <rect class="box drv" x="330" y="374" width="270" height="52" rx="12"/><text x="348" y="406" class="lbl">Disk (ATA)</text>
+  <rect class="box drv" x="620" y="374" width="270" height="52" rx="12"/><text x="638" y="406" class="lbl">Network card (e1000)</text>
+  <rect class="box drv" x="910" y="374" width="250" height="52" rx="12"/><text x="928" y="406" class="lbl">Display (UEFI GOP)</text>
+
+  <!-- kernel -->
+  <rect class="box kernel glow" x="40" y="458" width="1120" height="74" rx="14"/>
+  <text x="62" y="490" class="lbl">Microkernel (Rust)</text>
+  <text x="62" y="513" class="sub">capabilities + badges  -  IPC  -  shared memory  -  scheduler  -  Ed25519 secure boot  -  security event log (read-only)</text>
+
+  <!-- message paths -->
+  <path class="wire wire-anim" d="M175 374 V318"/>
+  <path class="wire wire-anim" d="M300 192 V248"/>
+  <path class="wire wire-anim" d="M480 318 V374"/>
+  <path class="wire wire-anim" d="M662 192 Q700 220 760 248"/>
+  <path class="wire wire-anim" d="M755 318 V374"/>
+  <path class="wire wire-anim" d="M1060 192 Q900 230 520 248"/>
+
+  <circle r="6" fill="#8ff0bd"><animateMotion dur="2.2s" repeatCount="indefinite" path="M175 374 V318"/></circle>
+  <circle r="6" fill="#62a0ea"><animateMotion dur="1.8s" repeatCount="indefinite" path="M300 192 V248 Q420 260 480 318 V374"/></circle>
+  <circle r="6" fill="#e5a50a"><animateMotion dur="2.6s" repeatCount="indefinite" path="M662 192 Q700 220 760 248 L755 318 V374"/></circle>
+  <circle r="5" fill="#ff7b72"><animateMotion dur="3s" repeatCount="indefinite" path="M520 248 Q900 230 1060 192"/></circle>
+
+  <!-- a blocked attempt: the assistant tries to reach the file server -->
+  <path d="M640 192 L560 248" stroke="#e01b24" stroke-width="2.5" stroke-dasharray="4 5" fill="none" class="block"/>
+  <g class="block">
+    <circle cx="600" cy="220" r="13" fill="#e01b24"/>
+    <path d="M594 214 L606 226 M606 214 L594 226" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+    <text x="470" y="226" class="tag" style="fill:#ff7b72">[CAP] denied</text>
+  </g>
+</svg>

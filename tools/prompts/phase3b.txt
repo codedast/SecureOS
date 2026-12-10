@@ -1,0 +1,968 @@
+Phase 3 of SecureOS: kernel heap, user-mode (ring 3) processes with SEPARATE address spaces, preemptive round-robin scheduling, and int 0x80 syscalls with strict pointer validation. Toolchain: nightly Rust, target x86_64-unknown-none, x86_64 = "0.15", spin = "0.9", bootloader_api = "0.11", and you MAY add linked_list_allocator = "0.10". Nothing else. Current main.rs, gdt.rs, interrupts.rs, memory.rs are below; console.rs (print!/println! macros, console::try_write_uptime), serial.rs (serial_println!), pic.rs (pic::init, pic::eoi(irq)) are unchanged and approved.
+
+DESIGN (follow exactly):
+A. Heap (kernel/src/heap.rs): map 1 MiB at virtual 0x4444_4444_0000 (PRESENT|WRITABLE|NO_EXECUTE, no USER) using the mapper + frame allocator; #[global_allocator] spin-locked linked_list_allocator::LockedHeap. Add `extern crate alloc;` in main. Do this BEFORE creating any process.
+B. Frame allocator must become a global: `pub static FRAMES: spin::Mutex<Option<BootInfoFrameAllocator>>` and mapper kept as global too (`pub static MAPPER: spin::Mutex<Option<OffsetPageTable<'static>>>`) plus `pub fn phys_offset() -> VirtAddr`. Always lock them inside without_interrupts.
+C. GDT: order = kernel code, kernel data, user data, user code, TSS. Export selectors (pub fn user_code_selector(), user_data_selector()) and `pub fn set_kernel_stack(top: VirtAddr)` that writes TSS.privilege_stack_table[0] (TSS must be a `static mut` / UnsafeCell so it can be updated; document SAFETY: only called with interrupts disabled on a single CPU).
+D. Trap frames (kernel/src/trap.rs): write the entry stubs in global_asm! for vectors 13 (#GP, has error code), 14 (#PF, has error code), 32 (timer, no error code; push dummy 0), 0x80 (syscall, push dummy 0). Each stub: push vector number, push all 15 GPRs (rax..r15), `mov rdi, rsp`, `call trap_dispatch`, `mov rsp, rax`, pop GPRs in reverse, `add rsp, 16` (vector + error), `iretq`. Define #[repr(C)] struct TrapFrame { r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax, vector, error, rip, cs, rflags, rsp, ss } matching the push order exactly. `extern "C" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame` dispatches:
+   - 32: pic::eoi(0); tick counter + uptime as before; return scheduler::schedule(frame).
+   - 0x80: syscall::handle(&mut *frame); return frame (or scheduler::schedule(frame) for yield/exit).
+   - 13/14: if (frame.cs & 3) == 3 (fault from user mode): println "[SEC] pid N killed: <page fault at CR2 / general protection fault>, rip=..", mark current process Dead, return scheduler::schedule(frame). If from kernel mode: print details and halt forever.
+   Install them in the IDT with set_handler_addr (unsafe). The 0x80 gate must have privilege level Ring3. Keep breakpoint, double fault (IST), keyboard (33) as x86-interrupt handlers.
+E. Address spaces (kernel/src/process.rs): new process = allocate a fresh zeroed P4 frame; copy ALL entries from the kernel P4 (kernel entries have no USER bit so ring 3 cannot touch them). User region uses P4 index 128 only (virtual 0x4000_0000_0000..): before creating processes, assert the kernel P4 entry 128 is unused, else print FAIL and halt. Map user code page(s) at 0x4000_0000_0000 (PRESENT|USER, executable, NOT writable) and a 16 KiB user stack ending at 0x4000_0010_0000 (PRESENT|WRITABLE|USER|NO_EXECUTE). Mapping into a non-active P4: build an OffsetPageTable over the new P4 via the physical-memory offset. Enable EFER.NXE before using NO_EXECUTE (x86_64::registers::model_specific::Efer).
+   Each process has: pid, state (Ready/Running/Dead), cr3 frame, a 16 KiB kernel stack (Box<[u8]>, 16-byte aligned top), saved `rsp: u64` pointing to a TrapFrame on that kernel stack. Initial TrapFrame: all GPRs 0, rip=0x4000_0000_0000, cs=user code selector (RPL 3), rflags=0x202, rsp=0x4000_0010_0000, ss=user data selector (RPL 3).
+F. Scheduler (kernel/src/scheduler.rs): process table Vec<Process> behind spin::Mutex (only touched with interrupts disabled — trap entry already has IF=0). Process 0 is the kernel idle task (main's hlt loop), using the kernel CR3 and the boot stack; its rsp is filled the first time it is preempted. schedule(frame): save frame ptr into current.rsp; pick next Ready/Running process round-robin (skip Dead; fall back to 0); if its cr3 differs, write Cr3; set_kernel_stack(next kernel stack top) (for idle: leave as is); return next.rsp.
+G. Syscalls (kernel/src/syscall.rs), number in rax, args rdi, rsi; return value in rax (negative = error):
+   0 write(ptr, len): len <= 256; the WHOLE range [ptr, ptr+len) must be inside user region 0x4000_0000_0000..0x4000_0010_0000 (checked_add, no overflow) AND every page in it must be mapped with USER bit in the current address space (check via the page table). Copy into a kernel buffer first, then print as "[pid N] text". On violation return -14 (EFAULT) and println "[SEC] pid N: write rejected, bad pointer {:#x}".
+   1 yield: reschedule.
+   2 exit: mark Dead, reschedule.
+   3 getpid: return pid.
+   Unknown: return -38.
+H. User programs (kernel/src/userprog.rs): position-independent machine code written in global_asm! in section ".text.user" between symbols (e.g. user_a_start/user_a_end), copied byte-wise into the process code page (must fit 4096 bytes). Use rip-relative lea for strings. Programs:
+   - prog_a: loop 5 times: write "hello from A", busy-wait ~ 20M iterations; then exit.
+   - prog_b: same with "hello from B".
+   - prog_evil: (1) write syscall with ptr = 0xFFFF_8000_0000_0000-ish kernel address (expect rejected), (2) write with ptr = 0x4000_000F_FFF0 and len = 200 (crosses past the user region end, expect rejected), (3) then read a qword from the kernel address 0x0000_8000_0000_0000 (kernel image) -> must be killed by page fault, never reach (4) write "ESCAPED - SECURITY BUG".
+I. main: after memory/pic init: NXE on, heap init, scheduler init (idle task), spawn A, B, evil, println "[ OK ] 3 user processes started", enable interrupts, then hlt loop. Keep the earlier boot checks.
+
+RULES: every unsafe block has a SAFETY comment; no unwrap()/expect() in trap paths; never hold a spin lock across a context switch; all page-table writes for a process happen before it first runs. Return complete files: kernel/Cargo.toml, kernel/src/main.rs, gdt.rs, interrupts.rs, memory.rs, heap.rs, trap.rs, process.rs, scheduler.rs, syscall.rs, userprog.rs.
+
+Current files:
+FILE: kernel/src/main.rs
+```rust
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+mod console;
+mod gdt;
+mod interrupts;
+mod memory;
+mod pic;
+mod serial;
+
+use bootloader_api::{
+    config::{BootloaderConfig, Mapping},
+    entry_point, BootInfo,
+};
+use core::{arch::asm, panic::PanicInfo};
+
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
+
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    serial::init();
+    serial_println!("SecureOS: serial initialized");
+
+    console::init(boot_info.framebuffer.take());
+    println!("[ OK ] Console initialized");
+
+    gdt::init();
+    println!("[ OK ] GDT + TSS loaded");
+
+    interrupts::init();
+    println!("[ OK ] IDT loaded");
+
+    let physical_memory_offset = boot_info.physical_memory_offset.into_option();
+    let boot_info: &'static bootloader_api::BootInfo = boot_info;
+    let regions = &boot_info.memory_regions;
+    let Some(physical_memory_offset) = physical_memory_offset else {
+        println!("[FAIL] Physical memory mapping missing");
+        halt_forever();
+    };
+    let (mapper, mut allocator) = memory::init(physical_memory_offset, regions);
+    println!("[ OK ] Memory manager initialized");
+
+    pic::init();
+    println!("[ OK ] PIC + PIT initialized");
+
+    x86_64::instructions::interrupts::enable();
+    println!("[ OK ] Interrupts enabled");
+
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        x86_64::instructions::interrupts::int3();
+    });
+    println!("[ OK ] Breakpoint handled; execution continued");
+
+    for index in 0..3 {
+        match allocator.allocate_frame() {
+            Some(frame) => println!(
+                "[ OK ] Frame {}: {:#x}",
+                index + 1,
+                frame.start_address().as_u64()
+            ),
+            None => println!("[FAIL] No usable physical frame available"),
+        }
+    }
+
+    let address = x86_64::VirtAddr::new(kernel_main as *const () as usize as u64);
+    match memory::translate_addr(address, &mapper) {
+        Some(physical) => println!(
+            "[ OK ] Virtual {:#x} -> physical {:#x}",
+            address.as_u64(),
+            physical.as_u64()
+        ),
+        None => println!("[FAIL] Virtual address is unmapped"),
+    }
+
+    println!("Type on the keyboard:");
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+fn halt_forever() -> ! {
+    x86_64::instructions::interrupts::disable();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    serial_println!("SecureOS panic: {}", info);
+    println!("SecureOS panic");
+    loop {
+        // SAFETY: The panic path is terminal; disabling interrupts and halting
+        // prevents further asynchronous execution after a kernel invariant failed.
+        unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}
+```
+FILE: kernel/src/gdt.rs
+```rust
+use spin::Lazy;
+use x86_64::{
+    structures::{
+        gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector},
+        tss::TaskStateSegment,
+    },
+    VirtAddr,
+};
+
+const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+
+#[repr(align(16))]
+struct DoubleFaultStack([u8; 20 * 1024]);
+
+static mut DF_STACK: DoubleFaultStack = DoubleFaultStack([0; 20 * 1024]);
+
+static TSS: Lazy<TaskStateSegment> = Lazy::new(|| {
+    let mut tss = TaskStateSegment::new();
+    // SAFETY: The aligned static stack has kernel lifetime and is reserved
+    // exclusively for the double-fault IST.
+    let stack = unsafe { core::ptr::addr_of!(DF_STACK.0) as *const u8 as u64 };
+    tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
+        VirtAddr::new(stack + core::mem::size_of::<DoubleFaultStack>() as u64);
+    tss
+});
+
+static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
+    let mut gdt = GlobalDescriptorTable::new();
+    let code = gdt.append(Descriptor::kernel_code_segment());
+    let data = gdt.append(Descriptor::kernel_data_segment());
+    let tss = gdt.append(Descriptor::tss_segment(&TSS));
+    (gdt, Selectors { code, data, tss })
+});
+
+struct Selectors {
+    code: SegmentSelector,
+    data: SegmentSelector,
+    tss: SegmentSelector,
+}
+
+pub fn init() {
+    use x86_64::instructions::{
+        segmentation::{DS, ES, SS, CS, Segment},
+        tables::load_tss,
+    };
+
+    GDT.0.load();
+    // SAFETY: The selectors refer to descriptors in the GDT loaded above;
+    // the data selector is a present kernel data segment.
+    unsafe {
+        CS::set_reg(GDT.1.code);
+        SS::set_reg(GDT.1.data);
+        DS::set_reg(GDT.1.data);
+        ES::set_reg(GDT.1.data);
+        load_tss(GDT.1.tss);
+    }
+}
+
+pub const fn double_fault_ist_index() -> u16 {
+    DOUBLE_FAULT_IST_INDEX
+}
+```
+FILE: kernel/src/interrupts.rs
+```rust
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use spin::Lazy;
+use x86_64::{
+    registers::control::Cr2,
+    structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode},
+};
+
+static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
+    let mut idt = InterruptDescriptorTable::new();
+    idt.breakpoint.set_handler_fn(breakpoint_handler);
+    // SAFETY: IST index 0 is configured with the dedicated double-fault stack.
+    unsafe {
+        idt.double_fault
+            .set_handler_fn(double_fault_handler)
+            .set_stack_index(crate::gdt::double_fault_ist_index());
+    }
+    idt.page_fault.set_handler_fn(page_fault_handler);
+    idt.general_protection_fault
+        .set_handler_fn(general_protection_handler);
+    idt[32].set_handler_fn(timer_handler);
+    idt[33].set_handler_fn(keyboard_handler);
+    idt
+});
+
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static SHIFT: AtomicBool = AtomicBool::new(false);
+
+pub fn init() {
+    IDT.load();
+}
+
+extern "x86-interrupt" fn breakpoint_handler(_frame: InterruptStackFrame) {
+    crate::println!("[ OK ] Breakpoint exception handled");
+}
+
+extern "x86-interrupt" fn double_fault_handler(
+    _frame: InterruptStackFrame,
+    _error_code: u64,
+) -> ! {
+    crate::println!("FATAL: double fault");
+    halt_forever()
+}
+
+extern "x86-interrupt" fn page_fault_handler(
+    frame: InterruptStackFrame,
+    error: PageFaultErrorCode,
+) {
+    crate::println!(
+        "FATAL: page fault at {:#x}, error {:?}, ip {:#x}",
+        Cr2::read_raw(),
+        error,
+        frame.instruction_pointer.as_u64()
+    );
+    halt_forever()
+}
+
+extern "x86-interrupt" fn general_protection_handler(
+    frame: InterruptStackFrame,
+    error: u64,
+) {
+    crate::println!(
+        "FATAL: general protection fault error {:#x}, ip {:#x}",
+        error,
+        frame.instruction_pointer.as_u64()
+    );
+    halt_forever()
+}
+
+extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
+    let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if ticks % 100 == 0 {
+        crate::console::try_write_uptime(ticks / 100);
+    }
+    crate::pic::eoi(0);
+}
+
+extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
+    // SAFETY: IRQ1 indicates a PS/2 byte is available at the controller data port.
+    let code = unsafe { read_port(0x60) };
+    keyboard_byte(code);
+    crate::pic::eoi(1);
+}
+
+fn keyboard_byte(code: u8) {
+    if code == 0x2a || code == 0x36 {
+        SHIFT.store(true, Ordering::Relaxed);
+        return;
+    }
+    if code == 0xaa || code == 0xb6 {
+        SHIFT.store(false, Ordering::Relaxed);
+        return;
+    }
+    if code & 0x80 != 0 {
+        return;
+    }
+    let shifted = SHIFT.load(Ordering::Relaxed);
+    let ch = match code {
+        0x02..=0x0b => {
+            const NORMAL: &[u8] = b"1234567890";
+            const UPPER: &[u8] = b"!@#$%^&*()";
+            Some(if shifted { UPPER[(code - 2) as usize] } else { NORMAL[(code - 2) as usize] })
+        }
+        0x10..=0x19 => Some(letter(code, b"qwertyuiop", shifted)),
+        0x1e..=0x26 => Some(letter(code, b"asdfghjkl", shifted)),
+        0x2c..=0x32 => Some(letter(code, b"zxcvbnm", shifted)),
+        0x39 => Some(b' '),
+        0x1c => Some(b'\n'),
+        0x0e => Some(8),
+        0x0c => Some(if shifted { b'_' } else { b'-' }),
+        0x0d => Some(if shifted { b'+' } else { b'=' }),
+        0x1a => Some(if shifted { b'{' } else { b'[' }),
+        0x1b => Some(if shifted { b'}' } else { b']' }),
+        0x27 => Some(if shifted { b':' } else { b';' }),
+        0x28 => Some(if shifted { b'"' } else { b'\'' }),
+        0x29 => Some(if shifted { b'~' } else { b'`' }),
+        0x2b => Some(if shifted { b'|' } else { b'\\' }),
+        0x33 => Some(if shifted { b'<' } else { b',' }),
+        0x34 => Some(if shifted { b'>' } else { b'.' }),
+        0x35 => Some(if shifted { b'?' } else { b'/' }),
+        _ => None,
+    };
+    if let Some(byte) = ch {
+        crate::print!("{}", byte as char);
+    }
+}
+
+fn letter(code: u8, keys: &[u8], shifted: bool) -> u8 {
+    let base = match code {
+        0x10..=0x19 => 0x10,
+        0x1e..=0x26 => 0x1e,
+        _ => 0x2c,
+    };
+    let byte = keys[(code - base) as usize];
+    if shifted {
+        byte.to_ascii_uppercase()
+    } else {
+        byte
+    }
+}
+
+fn halt_forever() -> ! {
+    loop {
+        x86_64::instructions::interrupts::disable();
+        x86_64::instructions::hlt();
+    }
+}
+
+/// The caller must have I/O permission and own the port.
+unsafe fn read_port(port: u16) -> u8 {
+    let value: u8;
+    // SAFETY: The caller guarantees ownership and permission for this device port.
+    unsafe {
+        core::arch::asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}
+```
+FILE: kernel/src/memory.rs
+```rust
+use bootloader_api::info::{MemoryRegionKind, MemoryRegions};
+use x86_64::{
+    structures::paging::{FrameAllocator, OffsetPageTable, PageTable, PhysFrame, Size4KiB, Translate},
+    PhysAddr, VirtAddr,
+};
+
+pub type MapperType = OffsetPageTable<'static>;
+
+pub fn init(
+    physical_memory_offset: u64,
+    regions: &'static MemoryRegions,
+) -> (MapperType, BootInfoFrameAllocator) {
+    let offset = VirtAddr::new(physical_memory_offset);
+    // SAFETY: The bootloader maps physical memory at the configured offset and
+    // the active level-4 table is valid for the current address space.
+    let mapper = unsafe { init_offset_page_table(offset) };
+    // SAFETY: The bootloader-provided memory map describes usable and reserved
+    // physical memory for the lifetime of the kernel.
+    let allocator = unsafe { BootInfoFrameAllocator::new(regions) };
+
+    let bytes = usable_bytes(regions);
+    crate::println!("Usable memory: {} MiB", bytes / (1024 * 1024));
+    (mapper, allocator)
+}
+
+unsafe fn init_offset_page_table(physical_memory_offset: VirtAddr) -> MapperType {
+    let level_4_table = active_level_4_table(physical_memory_offset);
+    // SAFETY: The caller guarantees the bootloader-provided physical mapping
+    // covers the active page tables at this offset.
+    unsafe { OffsetPageTable::new(level_4_table, physical_memory_offset) }
+}
+
+unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut PageTable {
+    use x86_64::registers::control::Cr3;
+    let (level_4_frame, _) = Cr3::read();
+    let physical = level_4_frame.start_address();
+    let virtual_address = physical_memory_offset + physical.as_u64();
+    let page_table_ptr: *mut PageTable = virtual_address.as_mut_ptr();
+    // SAFETY: The bootloader's direct physical map makes this physical page
+    // accessible, and CR3 identifies the active level-4 table.
+    unsafe { &mut *page_table_ptr }
+}
+
+pub fn translate_addr(address: VirtAddr, mapper: &MapperType) -> Option<PhysAddr> {
+    mapper.translate_addr(address)
+}
+
+pub struct BootInfoFrameAllocator {
+    regions: &'static MemoryRegions,
+    region_index: usize,
+    frame_index: usize,
+}
+
+impl BootInfoFrameAllocator {
+    /// Constructs an allocator from the bootloader memory map.
+    ///
+    /// # Safety
+    /// The memory map must describe all physical memory reserved for the kernel,
+    /// bootloader, and devices. Incorrect or stale maps can allocate live memory.
+    pub unsafe fn new(regions: &'static MemoryRegions) -> Self {
+        Self {
+            regions,
+            region_index: 0,
+            frame_index: 0,
+        }
+    }
+
+    pub fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        self.allocate_frame_inner()
+    }
+
+    fn allocate_frame_inner(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        loop {
+            let region = self.regions.iter().nth(self.region_index)?;
+            if region.kind != MemoryRegionKind::Usable {
+                self.region_index += 1;
+                self.frame_index = 0;
+                continue;
+            }
+
+            let frame_offset = (self.frame_index as u64).checked_mul(4096)?;
+            let start = region.start.checked_add(frame_offset)?;
+            if start.checked_add(4096)? > region.end {
+                self.region_index += 1;
+                self.frame_index = 0;
+                continue;
+            }
+
+            self.frame_index += 1;
+            if start == 0 {
+                continue;
+            }
+            return Some(PhysFrame::containing_address(PhysAddr::new(start)));
+        }
+    }
+}
+
+unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
+    fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        self.allocate_frame_inner()
+    }
+}
+
+fn usable_bytes(regions: &MemoryRegions) -> u64 {
+    regions
+        .iter()
+        .filter(|region| region.kind == MemoryRegionKind::Usable)
+        .map(|region| region.end.saturating_sub(region.start))
+        .fold(0u64, u64::saturating_add)
+}
+```
+
+Additional context you asked for:
+FILE: Cargo.toml
+```toml
+[workspace]
+members = ["kernel", "builder"]
+resolver = "2"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+```
+FILE: kernel/Cargo.toml
+```toml
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bootloader_api = "0.11"
+x86_64 = "0.15"
+spin = "0.9"
+```
+FILE: kernel/src/console.rs
+```rust
+use bootloader_api::info::{FrameBuffer, PixelFormat};
+use core::fmt::{self, Write};
+use spin::Mutex;
+
+const SCALE: usize = 2;
+const CELL_W: usize = 8 * SCALE;
+const CELL_H: usize = 8 * SCALE;
+const FG: [u8; 3] = [230, 235, 240];
+const BG: [u8; 3] = [8, 16, 32];
+
+static CONSOLE: Mutex<Option<Console>> = Mutex::new(None);
+
+struct StackStr {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackStr {
+    fn new() -> Self {
+        Self {
+            buf: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // SAFETY: `write_str` only copies bytes from valid UTF-8 strings, and
+        // `len` is advanced only by the number of copied bytes.
+        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
+    }
+}
+
+impl Write for StackStr {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let available = self.buf.len().saturating_sub(self.len);
+        let count = text.len().min(available);
+        self.buf[self.len..self.len + count].copy_from_slice(&text.as_bytes()[..count]);
+        self.len += count;
+        Ok(())
+    }
+}
+
+struct Console {
+    buffer: &'static mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bpp: usize,
+    format: PixelFormat,
+    column: usize,
+    row: usize,
+}
+
+pub fn init(framebuffer: Option<FrameBuffer>) {
+    let Some(framebuffer) = framebuffer else {
+        return;
+    };
+    let info = framebuffer.info();
+    let buffer = framebuffer.into_buffer();
+    let mut console = Console {
+        buffer,
+        width: info.width,
+        height: info.height,
+        stride: info.stride,
+        bpp: info.bytes_per_pixel,
+        format: info.pixel_format,
+        column: 0,
+        row: 0,
+    };
+    console.clear();
+    *CONSOLE.lock() = Some(console);
+}
+
+pub fn _print(args: fmt::Arguments<'_>) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(console) = CONSOLE.lock().as_mut() {
+            let _ = console.write_fmt(args);
+        }
+    });
+}
+
+pub fn try_write_uptime(seconds: u64) {
+    if let Some(mut guard) = CONSOLE.try_lock() {
+        if let Some(console) = guard.as_mut() {
+            let mut text = StackStr::new();
+            let _ = write!(&mut text, "uptime: {} s", seconds);
+            console.write_top_right(text.as_str());
+        }
+    }
+}
+
+impl Console {
+    fn valid(&self) -> bool {
+        self.bpp != 0
+            && self.width <= self.stride
+            && matches!(self.format, PixelFormat::Rgb | PixelFormat::Bgr | PixelFormat::U8)
+            && self.buffer.len()
+                >= self
+                    .stride
+                    .saturating_mul(self.bpp)
+                    .saturating_mul(self.height)
+    }
+
+    fn clear(&mut self) {
+        if !self.valid() {
+            return;
+        }
+        for y in 0..self.height {
+            for x in 0..self.width {
+                self.pixel(x, y, BG);
+            }
+        }
+    }
+
+    fn pixel(&mut self, x: usize, y: usize, color: [u8; 3]) {
+        if !self.valid() || x >= self.width || y >= self.height {
+            return;
+        }
+        let Some(offset) = y
+            .checked_mul(self.stride)
+            .and_then(|v| v.checked_add(x))
+            .and_then(|v| v.checked_mul(self.bpp))
+        else {
+            return;
+        };
+        let Some(end) = offset.checked_add(self.bpp) else {
+            return;
+        };
+        if end > self.buffer.len() {
+            return;
+        }
+        match self.format {
+            PixelFormat::Rgb if self.bpp >= 3 => {
+                self.buffer[offset..offset + 3].copy_from_slice(&color)
+            }
+            PixelFormat::Bgr if self.bpp >= 3 => {
+                self.buffer[offset] = color[2];
+                self.buffer[offset + 1] = color[1];
+                self.buffer[offset + 2] = color[0];
+            }
+            PixelFormat::U8 => {
+                self.buffer[offset] =
+                    ((color[0] as u16 + color[1] as u16 + color[2] as u16) / 3) as u8
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_char(&mut self, byte: u8) {
+        let glyph = FONT
+            .get(byte.saturating_sub(0x20) as usize)
+            .copied()
+            .unwrap_or([0; 8]);
+        let x0 = self.column.saturating_mul(CELL_W);
+        let y0 = self.row.saturating_mul(CELL_H);
+        for gy in 0..8 {
+            for gx in 0..8 {
+                let color = if glyph[gy] & (0x80 >> gx) != 0 {
+                    FG
+                } else {
+                    BG
+                };
+                for sy in 0..SCALE {
+                    for sx in 0..SCALE {
+                        self.pixel(x0 + gx * SCALE + sx, y0 + gy * SCALE + sy, color);
+                    }
+                }
+            }
+        }
+        self.column += 1;
+        if self.column >= self.width / CELL_W {
+            self.newline();
+        }
+    }
+
+    fn newline(&mut self) {
+        self.column = 0;
+        self.row += 1;
+        if self.row >= self.height / CELL_H {
+            self.scroll();
+            self.row = (self.height / CELL_H).saturating_sub(1);
+        }
+    }
+
+    fn scroll(&mut self) {
+        if !self.valid() || self.height < CELL_H {
+            return;
+        }
+        let row_bytes = self.stride.saturating_mul(self.bpp);
+        let shift = CELL_H.saturating_mul(row_bytes);
+        let len = row_bytes.saturating_mul(self.height).min(self.buffer.len());
+        if shift >= len {
+            self.clear();
+            return;
+        }
+        self.buffer.copy_within(shift..len, 0);
+        for y in self.height - CELL_H..self.height {
+            for x in 0..self.width {
+                self.pixel(x, y, BG);
+            }
+        }
+    }
+
+    fn write_top_right(&mut self, text: &str) {
+        let count = text.len().min(self.width / CELL_W);
+        let start = self.width / CELL_W - count;
+        for (i, byte) in text.bytes().take(count).enumerate() {
+            let glyph = FONT
+                .get(byte.saturating_sub(0x20) as usize)
+                .copied()
+                .unwrap_or([0; 8]);
+            for gy in 0..8 {
+                for gx in 0..8 {
+                    let color = if glyph[gy] & (0x80 >> gx) != 0 {
+                        FG
+                    } else {
+                        BG
+                    };
+                    for sy in 0..SCALE {
+                        for sx in 0..SCALE {
+                            self.pixel(
+                                (start + i) * CELL_W + gx * SCALE + sx,
+                                gy * SCALE + sy,
+                                color,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Write for Console {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            match byte {
+                b'\n' => self.newline(),
+                b'\r' => self.column = 0,
+                8 | 127 => {
+                    if self.column > 0 {
+                        self.column -= 1;
+                        self.draw_char(b' ');
+                        self.column = self.column.saturating_sub(1);
+                    }
+                }
+                0x20..=0x7e => self.draw_char(byte),
+                _ => self.draw_char(b'?'),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            $crate::console::_print(core::format_args!($($arg)*));
+            $crate::serial::_print(core::format_args!($($arg)*));
+        });
+    }};
+}
+
+#[macro_export]
+macro_rules! println {
+    () => ($crate::print!("\n"));
+    ($fmt:expr) => ($crate::print!(concat!($fmt, "\n")));
+    ($fmt:expr, $($arg:tt)*) => ($crate::print!(concat!($fmt, "\n"), $($arg)*));
+}
+
+// Public-domain IBM/VGA-compatible 8x8 glyphs, ASCII 0x20..=0x7e.
+// Each row is MSB-left.
+const FONT: [[u8; 8]; 95] = [
+    [0,0,0,0,0,0,0,0],[0x18,0x18,0x18,0x18,0x18,0,0x18,0],[0x6c,0x6c,0x24,0,0,0,0,0],
+    [0x6c,0x6c,0xfe,0x6c,0xfe,0x6c,0x6c,0],[0x10,0x7c,0xd0,0x7c,0x16,0x7c,0x10,0],
+    [0x62,0x66,0x0c,0x18,0x30,0x66,0x46,0],[0x38,0x6c,0x38,0x76,0xdc,0xcc,0x76,0],[0x18,0x18,0x30,0,0,0,0,0],
+    [0x0c,0x18,0x30,0x30,0x30,0x18,0x0c,0],[0x30,0x18,0x0c,0x0c,0x0c,0x18,0x30,0],
+    [0,0x66,0x3c,0xff,0x3c,0x66,0,0],[0,0x18,0x18,0x7e,0x18,0x18,0,0],[0,0,0,0,0,0x18,0x18,0x30],
+    [0,0,0,0x7e,0,0,0,0],[0,0,0,0,0,0x18,0x18,0],[0x06,0x0c,0x18,0x30,0x60,0xc0,0x80,0],
+    [0x7c,0xc6,0xce,0xde,0xf6,0xe6,0x7c,0],[0x18,0x38,0x18,0x18,0x18,0x18,0x7e,0],[0x7c,0xc6,0x06,0x1c,0x70,0xc0,0xfe,0],
+    [0x7c,0xc6,0x06,0x3c,0x06,0xc6,0x7c,0],[0x1c,0x3c,0x6c,0xcc,0xfe,0x0c,0x1e,0],[0xfe,0xc0,0xfc,0x06,0x06,0xc6,0x7c,0],
+    [0x38,0x60,0xc0,0xfc,0xc6,0xc6,0x7c,0],[0xfe,0xc6,0x0c,0x18,0x30,0x30,0x30,0],[0x7c,0xc6,0xc6,0x7c,0xc6,0xc6,0x7c,0],
+    [0x7c,0xc6,0xc6,0x7e,0x06,0x0c,0x78,0],[0,0x18,0x18,0,0,0x18,0x18,0],[0,0x18,0x18,0,0,0x18,0x18,0x30],
+    [0x0e,0x18,0x30,0x60,0x30,0x18,0x0e,0],[0,0,0x7e,0,0x7e,0,0,0],[0x70,0x18,0x0c,0x06,0x0c,0x18,0x70,0],
+    [0x7c,0xc6,0x0c,0x18,0x18,0,0x18,0],[0x7c,0xc6,0xde,0xde,0xde,0xc0,0x78,0],[0x38,0x6c,0xc6,0xc6,0xfe,0xc6,0xc6,0],
+    [0xfc,0x66,0x66,0x7c,0x66,0x66,0xfc,0],[0x3c,0x66,0xc0,0xc0,0xc0,0x66,0x3c,0],[0xf8,0x6c,0x66,0x66,0x66,0x6c,0xf8,0],
+    [0xfe,0x62,0x68,0x78,0x68,0x62,0xfe,0],[0xfe,0x62,0x68,0x78,0x68,0x60,0xf0,0],[0x3c,0x66,0xc0,0xc0,0xce,0x66,0x3e,0],
+    [0xc6,0xc6,0xc6,0xfe,0xc6,0xc6,0xc6,0],[0x3c,0x18,0x18,0x18,0x18,0x18,0x3c,0],[0x1e,0x0c,0x0c,0x0c,0xcc,0xcc,0x78,0],
+    [0xe6,0x66,0x6c,0x78,0x6c,0x66,0xe6,0],[0xf0,0x60,0x60,0x60,0x62,0x66,0xfe,0],[0xc6,0xee,0xfe,0xfe,0xd6,0xc6,0xc6,0],
+    [0xc6,0xe6,0xf6,0xde,0xce,0xc6,0xc6,0],[0x7c,0xc6,0xc6,0xc6,0xc6,0xc6,0x7c,0],[0xfc,0x66,0x66,0x7c,0x60,0x60,0xf0,0],
+    [0x7c,0xc6,0xc6,0xc6,0xd6,0xcc,0x7a,0],[0xfc,0x66,0x66,0x7c,0x6c,0x66,0xe6,0],[0x7c,0xc6,0xe0,0x7c,0x06,0xc6,0x7c,0],
+    [0x7e,0x7e,0x5a,0x18,0x18,0x18,0x3c,0],[0xc6,0xc6,0xc6,0xc6,0xc6,0xc6,0x7c,0],[0xc6,0xc6,0xc6,0xc6,0xc6,0x6c,0x38,0],
+    [0xc6,0xc6,0xc6,0xd6,0xfe,0xee,0xc6,0],[0xc6,0xc6,0x6c,0x38,0x6c,0xc6,0xc6,0],[0x66,0x66,0x66,0x3c,0x18,0x18,0x3c,0],
+    [0xfe,0xc6,0x8c,0x18,0x32,0x66,0xfe,0],[0x3c,0x30,0x30,0x30,0x30,0x30,0x3c,0],[0xc0,0x60,0x30,0x18,0x0c,0x06,0x02,0],
+    [0x3c,0x0c,0x0c,0x0c,0x0c,0x0c,0x3c,0],[0x10,0x38,0x6c,0xc6,0,0,0,0],[0,0,0,0,0,0,0,0xff],
+    [0x30,0x18,0x0c,0,0,0,0,0],[0,0,0x78,0x0c,0x7c,0xcc,0x76,0],[0xe0,0x60,0x60,0x7c,0x66,0x66,0xdc,0],
+    [0,0,0x7c,0xc6,0xc0,0xc6,0x7c,0],[0x1c,0x0c,0x0c,0x7c,0xcc,0xcc,0x76,0],[0,0,0x7c,0xc6,0xfe,0xc0,0x7c,0],
+    [0x38,0x6c,0x60,0xf8,0x60,0x60,0xf0,0],[0,0,0x76,0xcc,0xcc,0x7c,0x0c,0xf8],[0xe0,0x60,0x6c,0x76,0x66,0x66,0xe6,0],
+    [0x18,0,0x38,0x18,0x18,0x18,0x3c,0],[0x0c,0,0x1c,0x0c,0x0c,0xcc,0xcc,0x78],[0xe0,0x60,0x66,0x6c,0x78,0x6c,0xe6,0],
+    [0x38,0x18,0x18,0x18,0x18,0x18,0x3c,0],[0,0,0xec,0xfe,0xd6,0xd6,0xc6,0],[0,0,0xdc,0x66,0x66,0x66,0x66,0],
+    [0,0,0x7c,0xc6,0xc6,0xc6,0x7c,0],[0,0,0xdc,0x66,0x66,0x7c,0x60,0xf0],[0,0,0x76,0xcc,0xcc,0x7c,0x0c,0x1e],
+    [0,0,0xdc,0x76,0x66,0x60,0xf0,0],[0,0,0x7e,0xc0,0x7c,0x06,0xfc,0],[0x10,0x30,0x7c,0x30,0x30,0x36,0x1c,0],
+    [0,0,0xcc,0xcc,0xcc,0xcc,0x76,0],[0,0,0xc6,0xc6,0xc6,0x6c,0x38,0],[0,0,0xc6,0xd6,0xd6,0xfe,0x6c,0],
+    [0,0,0xc6,0x6c,0x38,0x6c,0xc6,0],[0,0,0xc6,0xc6,0xc6,0x7e,0x06,0xfc],[0,0,0xfe,0x8c,0x18,0x32,0xfe,0],
+    [0x0e,0x18,0x18,0x70,0x18,0x18,0x0e,0],[0x18,0x18,0x18,0,0x18,0x18,0x18,0],[0x70,0x18,0x18,0x0e,0x18,0x18,0x70,0],
+    [0x76,0xdc,0,0,0,0,0,0],
+];
+```
+FILE: kernel/src/serial.rs
+```rust
+use core::{arch::asm, fmt};
+use spin::Mutex;
+
+const COM1: u16 = 0x3f8;
+static SERIAL: Mutex<Serial> = Mutex::new(Serial);
+
+struct Serial;
+
+pub fn init() {
+    let _guard = SERIAL.lock();
+    // SAFETY: The kernel owns the legacy COM1 UART during early boot.
+    unsafe {
+        outb(COM1 + 3, 0x03);
+        outb(COM1 + 1, 0x00);
+        outb(COM1 + 3, 0x83);
+        outb(COM1, 0x01);
+        outb(COM1 + 1, 0x00);
+        outb(COM1 + 3, 0x03);
+        outb(COM1 + 2, 0x07);
+        outb(COM1 + 4, 0x03);
+    }
+}
+
+pub fn _print(args: fmt::Arguments<'_>) {
+    let _guard = SERIAL.lock();
+    let _ = fmt::write(&mut Serial, args);
+}
+
+impl fmt::Write for Serial {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            if byte == b'\n' {
+                self.write_byte(b'\r');
+            }
+            self.write_byte(byte);
+        }
+        Ok(())
+    }
+}
+
+impl Serial {
+    fn write_byte(&mut self, byte: u8) {
+        for _ in 0..100_000 {
+            // SAFETY: COM1 is owned by this driver; reading its line-status register
+            // is valid at ring 0.
+            let ready = unsafe { inb(COM1 + 5) } & 0x20 != 0;
+            if ready {
+                // SAFETY: DLAB is clear and the status register reports the
+                // transmitter holding register is ready.
+                unsafe { outb(COM1, byte) };
+                return;
+            }
+        }
+    }
+}
+
+/// The caller must have I/O permission and own the addressed device register.
+unsafe fn outb(port: u16, value: u8) {
+    // SAFETY: The caller guarantees valid I/O permission and register ownership.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// The caller must have I/O permission and own the addressed device register.
+unsafe fn inb(port: u16) -> u8 {
+    let value: u8;
+    // SAFETY: The caller guarantees valid I/O permission and register ownership.
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") value,
+            options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+#[macro_export]
+macro_rules! serial_print {
+    ($($arg:tt)*) => ($crate::serial::_print(core::format_args!($($arg)*)));
+}
+
+#[macro_export]
+macro_rules! serial_println {
+    () => ($crate::serial_print!("\n"));
+    ($fmt:expr) => ($crate::serial_print!(concat!($fmt, "\n")));
+    ($fmt:expr, $($arg:tt)*) => ($crate::serial_print!(concat!($fmt, "\n"), $($arg)*));
+}
+```
+FILE: kernel/src/pic.rs
+```rust
+use core::arch::asm;
+
+const PIC1_COMMAND: u16 = 0x20;
+const PIC1_DATA: u16 = 0x21;
+const PIC2_COMMAND: u16 = 0xa0;
+const PIC2_DATA: u16 = 0xa1;
+const PIT_COMMAND: u16 = 0x43;
+const PIT_CHANNEL0: u16 = 0x40;
+
+pub fn init() {
+    // SAFETY: The kernel initializes and owns the legacy PIC and PIT ports.
+    unsafe {
+        outb(PIC1_COMMAND, 0x11);
+        io_wait();
+        outb(PIC2_COMMAND, 0x11);
+        io_wait();
+        outb(PIC1_DATA, 32);
+        io_wait();
+        outb(PIC2_DATA, 40);
+        io_wait();
+        outb(PIC1_DATA, 4);
+        io_wait();
+        outb(PIC2_DATA, 2);
+        io_wait();
+        outb(PIC1_DATA, 0x01);
+        io_wait();
+        outb(PIC2_DATA, 0x01);
+        io_wait();
+        outb(PIC1_DATA, 0xfc); // Only IRQ0 and IRQ1 unmasked.
+        outb(PIC2_DATA, 0xff);
+
+        let divisor: u16 = 11932; // 1,193,182 Hz / 100 Hz.
+        outb(PIT_COMMAND, 0x36);
+        outb(PIT_CHANNEL0, divisor as u8);
+        outb(PIT_CHANNEL0, (divisor >> 8) as u8);
+    }
+}
+
+pub fn eoi(irq: u8) {
+    // SAFETY: PIC EOI commands are valid for acknowledged hardware IRQs.
+    unsafe {
+        if irq >= 8 {
+            outb(PIC2_COMMAND, 0x20);
+        }
+        outb(PIC1_COMMAND, 0x20);
+    }
+}
+
+/// The caller must have I/O permission and own the addressed device register.
+unsafe fn outb(port: u16, value: u8) {
+    // SAFETY: The caller guarantees valid port I/O permission and ownership.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+unsafe fn io_wait() {
+    // SAFETY: Port 0x80 is the conventional legacy I/O delay port.
+    unsafe { outb(0x80, 0) };
+}
+```
+Now produce the complete files listed above. Do not ask further questions; make reasonable choices and state them in code comments.

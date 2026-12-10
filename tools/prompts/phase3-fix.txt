@@ -1,0 +1,911 @@
+Supervisor review of your phase 3 code. Fix everything below and return COMPLETE corrected files: kernel/src/main.rs, heap.rs, process.rs, scheduler.rs, syscall.rs, trap.rs, userprog.rs (and gdt.rs/memory.rs only if you change them). Do not ask questions.
+
+COMPILE ERRORS (x86_64 0.15 API):
+- PageTableFlags::USER does not exist -> PageTableFlags::USER_ACCESSIBLE.
+- allocate_frame() is a trait method: import x86_64::structures::paging::FrameAllocator wherever used.
+- translate_addr/translate need `use x86_64::structures::paging::Translate`.
+- PageTableLevel does not exist there; remove page_has_user's fake implementation (see SECURITY BUG 1).
+- Efer::update is unsafe: wrap in unsafe with a SAFETY comment.
+- crate::scheduler::table_for_current does not exist: add `pub fn with_current<R>(f: impl FnOnce(&Process) -> R) -> Option<R>` in scheduler.rs and use it.
+
+SECURITY BUG 1 (critical): Process::user_page_has_user never checks the USER bit; it only checks that the address translates. Implement it with Translate::translate(addr) -> TranslateResult::Mapped { flags, .. } and require flags.contains(PRESENT | USER_ACCESSIBLE). Note: the leaf flags alone are not enough on x86 — all levels must have USER; since we only map user pages in P4 index 128 via map_to (which propagates USER to parents), additionally require the address to be inside [USER_BASE, USER_END). Keep both checks.
+
+SECURITY BUG 2 (critical): scheduler loses the idle task. When current == 0 the trap frame is never saved, and when no process is runnable schedule() returns the *current* frame — which after exit/kill is the DEAD process's frame, so a killed process would resume. Fix: static IDLE_RSP: AtomicU64 + KERNEL_CR3 saved at scheduler::init(); when current==0 save frame into IDLE_RSP; when switching to idle return IDLE_RSP and restore KERNEL_CR3 if different. A Dead process must never be returned.
+
+BUG 3: user programs pass length 13 for the 12-byte strings "hello from A/B" -> use 12 (or compute with label arithmetic msg_end - msg).
+BUG 4: evil program step (3) reads 0x0000_8000_0000_0000 which is NON-CANONICAL (gives #GP, not a page fault on kernel memory). Use the kernel image address 0x0000_0080_0000_0000 instead. After the read, add step (4): write syscall with "ESCAPED - SECURITY BUG" then exit — it must never print.
+BUG 5: global_asm user code: wrap in `.pushsection .text.user,"ax"` / `.popsection` so later code does not land in that section. Make all labels unique.
+BUG 6: trap stub must execute `cld` before `call trap_dispatch` (SysV requires DF=0; user mode can set DF).
+BUG 7: when a user process is killed by a fault, also print which pid and keep the system running (already intended — verify the path returns a valid frame per BUG 2).
+
+Current files and compiler error list follow.
+error: could not compile `kernel` (bin "kernel") due to 14 previous errors; 3 warnings emitted	
+error[E0133]: call to unsafe function `model_specific::x86_64::<impl Efer>::update` is unsafe and requires unsafe function or block	  --> kernel\src\main.rs:59:5
+error[E0425]: cannot find function `table_for_current` in module `crate::scheduler`	  --> kernel\src\syscall.rs:47:39
+error[E0432]: unresolved import `x86_64::structures::paging::PageTableLevel`	   --> kernel\src\process.rs:116:9
+error[E0599]: no associated function or constant named `USER` found for struct `PageTableFlags` in the current scope	  --> kernel\src\process.rs:62:67
+error[E0599]: no associated function or constant named `USER` found for struct `PageTableFlags` in the current scope	  --> kernel\src\process.rs:71:71
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\heap.rs:24:38
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:32:35
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:50:37
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:51:40
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:51:66
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:52:24
+error[E0599]: no method named `allocate_frame` found for mutable reference `&mut BootInfoFrameAllocator` in the current scope	  --> kernel\src\process.rs:52:50
+error[E0599]: no method named `translate_addr` found for mutable reference `&mut OffsetPageTable<'static>` in the current scope	   --> kernel\src\process.rs:118:12
+error[E0599]: no method named `translate_addr` found for struct `OffsetPageTable<'a>` in the current scope	   --> kernel\src\process.rs:110:23
+FILE: kernel/src/main.rs
+```rust
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+extern crate alloc;
+
+mod console;
+mod gdt;
+mod heap;
+mod interrupts;
+mod memory;
+mod pic;
+mod process;
+mod scheduler;
+mod serial;
+mod syscall;
+mod trap;
+mod userprog;
+
+use bootloader_api::{
+    config::{BootloaderConfig, Mapping},
+    entry_point, BootInfo,
+};
+use core::{arch::asm, panic::PanicInfo};
+use x86_64::VirtAddr;
+
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
+
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    serial::init();
+    serial_println!("SecureOS: serial initialized");
+
+    console::init(boot_info.framebuffer.take());
+    println!("[ OK ] Console initialized");
+
+    gdt::init();
+    println!("[ OK ] GDT + TSS loaded");
+
+    interrupts::init();
+    println!("[ OK ] IDT loaded");
+
+    let Some(physical_memory_offset) = boot_info.physical_memory_offset.into_option() else {
+        println!("[FAIL] Physical memory mapping missing");
+        halt_forever();
+    };
+    let boot_info: &'static BootInfo = boot_info;
+    memory::init(physical_memory_offset, &boot_info.memory_regions);
+    println!("[ OK ] Memory manager initialized");
+
+    pic::init();
+    println!("[ OK ] PIC + PIT initialized");
+
+    x86_64::registers::model_specific::Efer::update(|efer| {
+        efer.insert(x86_64::registers::model_specific::EferFlags::NO_EXECUTE_ENABLE);
+    });
+
+    if !heap::init() {
+        println!("[FAIL] Kernel heap initialization failed");
+        halt_forever();
+    }
+    println!("[ OK ] Kernel heap initialized");
+
+    if !process::kernel_user_region_available() {
+        println!("[FAIL] Kernel P4 entry 128 is in use");
+        halt_forever();
+    }
+
+    scheduler::init();
+    if !scheduler::spawn(userprog::Program::A)
+        || !scheduler::spawn(userprog::Program::B)
+        || !scheduler::spawn(userprog::Program::Evil)
+    {
+        println!("[FAIL] Unable to create user processes");
+        halt_forever();
+    }
+    println!("[ OK ] 3 user processes started");
+
+    x86_64::instructions::interrupts::enable();
+    println!("[ OK ] Interrupts enabled");
+
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        x86_64::instructions::interrupts::int3();
+    });
+    println!("[ OK ] Breakpoint handled; execution continued");
+
+    for index in 0..3 {
+        let frame = memory::allocate_frame();
+        match frame {
+            Some(frame) => println!(
+                "[ OK ] Frame {}: {:#x}",
+                index + 1,
+                frame.start_address().as_u64()
+            ),
+            None => println!("[FAIL] No usable physical frame available"),
+        }
+    }
+
+    let address = VirtAddr::new(kernel_main as *const () as usize as u64);
+    let physical = x86_64::instructions::interrupts::without_interrupts(|| {
+        memory::MAPPER
+            .lock()
+            .as_ref()
+            .and_then(|mapper| memory::translate_addr(address, mapper))
+    });
+    match physical {
+        Some(physical) => println!(
+            "[ OK ] Virtual {:#x} -> physical {:#x}",
+            address.as_u64(),
+            physical.as_u64()
+        ),
+        None => println!("[FAIL] Virtual address is unmapped"),
+    }
+
+    println!("Type on the keyboard:");
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+fn halt_forever() -> ! {
+    x86_64::instructions::interrupts::disable();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    serial_println!("SecureOS panic: {}", info);
+    println!("SecureOS panic");
+    loop {
+        // SAFETY: The panic path is terminal; disabling interrupts and halting
+        // prevents asynchronous execution after a kernel invariant failed.
+        unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}
+```
+FILE: kernel/src/gdt.rs
+```rust
+use spin::Lazy;
+use x86_64::{
+    structures::{
+        gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector},
+        tss::TaskStateSegment,
+    },
+    VirtAddr,
+};
+
+const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+
+#[repr(align(16))]
+struct DoubleFaultStack([u8; 20 * 1024]);
+
+static mut DF_STACK: DoubleFaultStack = DoubleFaultStack([0; 20 * 1024]);
+static mut TSS: TaskStateSegment = TaskStateSegment::new();
+
+static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
+    let mut gdt = GlobalDescriptorTable::new();
+    let kernel_code = gdt.append(Descriptor::kernel_code_segment());
+    let kernel_data = gdt.append(Descriptor::kernel_data_segment());
+    let user_data = gdt.append(Descriptor::user_data_segment());
+    let user_code = gdt.append(Descriptor::user_code_segment());
+
+    // SAFETY: These static objects have kernel lifetime; initialization occurs
+    // once, before the GDT or TSS is loaded, with interrupts disabled.
+    unsafe {
+        let stack = core::ptr::addr_of!(DF_STACK.0) as *const u8 as u64;
+        TSS.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
+            VirtAddr::new(stack + core::mem::size_of::<DoubleFaultStack>() as u64);
+        let tss = &*core::ptr::addr_of!(TSS);
+        let tss_selector = gdt.append(Descriptor::tss_segment(tss));
+        (
+            gdt,
+            Selectors {
+                kernel_code,
+                kernel_data,
+                user_data,
+                user_code,
+                tss: tss_selector,
+            },
+        )
+    }
+});
+
+struct Selectors {
+    kernel_code: SegmentSelector,
+    kernel_data: SegmentSelector,
+    user_data: SegmentSelector,
+    user_code: SegmentSelector,
+    tss: SegmentSelector,
+}
+
+pub fn init() {
+    use x86_64::instructions::{
+        segmentation::{DS, ES, SS, CS, Segment},
+        tables::load_tss,
+    };
+
+    GDT.0.load();
+    // SAFETY: Selectors reference valid descriptors in the freshly loaded GDT.
+    unsafe {
+        CS::set_reg(GDT.1.kernel_code);
+        SS::set_reg(GDT.1.kernel_data);
+        DS::set_reg(GDT.1.kernel_data);
+        ES::set_reg(GDT.1.kernel_data);
+        load_tss(GDT.1.tss);
+    }
+}
+
+pub fn user_code_selector() -> SegmentSelector {
+    GDT.1.user_code
+}
+
+pub fn user_data_selector() -> SegmentSelector {
+    GDT.1.user_data
+}
+
+pub fn set_kernel_stack(top: VirtAddr) {
+    // SAFETY: Only called with interrupts disabled on this single-CPU kernel;
+    // the TSS is initialized before scheduling and no other writer exists.
+    unsafe {
+        (*core::ptr::addr_of_mut!(TSS)).privilege_stack_table[0] = top;
+    }
+}
+
+pub const fn double_fault_ist_index() -> u16 {
+    DOUBLE_FAULT_IST_INDEX
+}
+```
+FILE: kernel/src/memory.rs
+```rust
+use bootloader_api::info::{MemoryRegionKind, MemoryRegions};
+use spin::Mutex;
+use x86_64::{
+    structures::paging::{
+        FrameAllocator, Mapper, OffsetPageTable, PageTable, PhysFrame, Size4KiB, Translate,
+    },
+    PhysAddr, VirtAddr,
+};
+
+pub type MapperType = OffsetPageTable<'static>;
+
+pub static MAPPER: Mutex<Option<MapperType>> = Mutex::new(None);
+pub static FRAMES: Mutex<Option<BootInfoFrameAllocator>> = Mutex::new(None);
+static PHYS_OFFSET: Mutex<Option<VirtAddr>> = Mutex::new(None);
+
+pub fn init(physical_memory_offset: u64, regions: &'static MemoryRegions) {
+    let offset = VirtAddr::new(physical_memory_offset);
+    // SAFETY: Bootloader provides the physical map and the active level-4 table.
+    let mapper = unsafe { init_offset_page_table(offset) };
+    // SAFETY: The bootloader memory map remains valid for the kernel lifetime.
+    let allocator = unsafe { BootInfoFrameAllocator::new(regions) };
+    *MAPPER.lock() = Some(mapper);
+    *FRAMES.lock() = Some(allocator);
+    *PHYS_OFFSET.lock() = Some(offset);
+
+    crate::println!(
+        "Usable memory: {} MiB",
+        usable_bytes(regions) / (1024 * 1024)
+    );
+}
+
+pub fn phys_offset() -> VirtAddr {
+    PHYS_OFFSET.lock().unwrap_or_else(|| VirtAddr::zero())
+}
+
+pub fn allocate_frame() -> Option<PhysFrame<Size4KiB>> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        FRAMES.lock().as_mut()?.allocate_frame()
+    })
+}
+
+pub unsafe fn init_offset_page_table(offset: VirtAddr) -> MapperType {
+    let level_4_table = unsafe { active_level_4_table(offset) };
+    // SAFETY: The caller guarantees the active P4 is mapped at the physical offset.
+    unsafe { OffsetPageTable::new(level_4_table, offset) }
+}
+
+unsafe fn active_level_4_table(offset: VirtAddr) -> &'static mut PageTable {
+    use x86_64::registers::control::Cr3;
+    let (frame, _) = Cr3::read();
+    let pointer = (offset + frame.start_address().as_u64()).as_mut_ptr();
+    // SAFETY: CR3 identifies the active table and the direct physical map covers it.
+    unsafe { &mut *pointer }
+}
+
+pub fn translate_addr(address: VirtAddr, mapper: &MapperType) -> Option<PhysAddr> {
+    mapper.translate_addr(address)
+}
+
+pub struct BootInfoFrameAllocator {
+    regions: &'static MemoryRegions,
+    region_index: usize,
+    frame_index: usize,
+}
+
+impl BootInfoFrameAllocator {
+    /// # Safety
+    /// `regions` must accurately exclude memory already owned by the kernel.
+    pub unsafe fn new(regions: &'static MemoryRegions) -> Self {
+        Self { regions, region_index: 0, frame_index: 0 }
+    }
+
+    fn allocate_frame_inner(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        loop {
+            let region = self.regions.iter().nth(self.region_index)?;
+            if region.kind != MemoryRegionKind::Usable {
+                self.region_index += 1;
+                self.frame_index = 0;
+                continue;
+            }
+            let start = region.start.checked_add((self.frame_index as u64).checked_mul(4096)?)?;
+            if start.checked_add(4096)? > region.end {
+                self.region_index += 1;
+                self.frame_index = 0;
+                continue;
+            }
+            self.frame_index += 1;
+            if start != 0 {
+                return Some(PhysFrame::containing_address(PhysAddr::new(start)));
+            }
+        }
+    }
+}
+
+unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
+    fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        self.allocate_frame_inner()
+    }
+}
+
+fn usable_bytes(regions: &MemoryRegions) -> u64 {
+    regions.iter()
+        .filter(|region| region.kind == MemoryRegionKind::Usable)
+        .map(|region| region.end.saturating_sub(region.start))
+        .fold(0, u64::saturating_add)
+}
+```
+FILE: kernel/src/heap.rs
+```rust
+use linked_list_allocator::LockedHeap;
+use x86_64::{
+    structures::paging::{Mapper, Page, PageTableFlags, Size4KiB},
+    VirtAddr,
+};
+
+#[global_allocator]
+static ALLOCATOR: LockedHeap = LockedHeap::empty();
+
+const HEAP_START: u64 = 0x4444_4444_0000;
+const HEAP_SIZE: usize = 1024 * 1024;
+
+pub fn init() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut mapper_guard = crate::memory::MAPPER.lock();
+        let mut frames_guard = crate::memory::FRAMES.lock();
+        let (Some(mapper), Some(frames)) = (mapper_guard.as_mut(), frames_guard.as_mut()) else {
+            return false;
+        };
+
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        for address in (HEAP_START..HEAP_START + HEAP_SIZE as u64).step_by(4096) {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+            let Some(frame) = frames.allocate_frame() else { return false };
+            // SAFETY: The frame allocator returns unused frames; the heap range
+            // is reserved by this initializer and is mapped before allocator use.
+            if unsafe { mapper.map_to(page, frame, flags, frames) }.is_err() {
+                return false;
+            }
+        }
+        // SAFETY: All heap pages were mapped writable and are exclusively managed
+        // by the global allocator from this point onward.
+        unsafe { ALLOCATOR.lock().init(HEAP_START as *mut u8, HEAP_SIZE) };
+        true
+    })
+}
+```
+FILE: kernel/src/process.rs
+```rust
+use alloc::{boxed::Box, vec};
+use x86_64::{
+    registers::control::{Cr3, Cr3Flags},
+    structures::paging::{
+        Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
+    },
+    PhysAddr, VirtAddr,
+};
+
+pub const USER_BASE: u64 = 0x4000_0000_0000;
+pub const USER_END: u64 = 0x4000_0010_0000;
+const USER_STACK_SIZE: usize = 16 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State { Ready, Running, Dead }
+
+pub struct Process {
+    pub pid: usize,
+    pub state: State,
+    pub cr3: PhysFrame<Size4KiB>,
+    pub kernel_stack: Box<[u8]>,
+    pub rsp: u64,
+}
+
+impl Process {
+    pub fn new(pid: usize, code: &[u8]) -> Option<Self> {
+        if code.len() > 4096 { return None; }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let mut frames = crate::memory::FRAMES.lock();
+            let frames = frames.as_mut()?;
+            let p4_frame = frames.allocate_frame()?;
+            let p4_ptr = (offset + p4_frame.start_address().as_u64()).as_mut_ptr::<PageTable>();
+
+            // SAFETY: `p4_frame` is newly allocated and mapped through the
+            // bootloader physical-memory offset.
+            unsafe { p4_ptr.write(PageTable::new()) };
+
+            let (kernel_frame, _) = Cr3::read();
+            let kernel_ptr = (offset + kernel_frame.start_address().as_u64()).as_ptr::<PageTable>();
+            // SAFETY: Both pointers address valid physical page-table frames.
+            unsafe {
+                for index in 0..512 {
+                    (*p4_ptr)[index] = (*kernel_ptr)[index].clone();
+                }
+            }
+            if unsafe { (*p4_ptr)[128].is_unused() } == false { return None; }
+
+            let mut mapper = unsafe { OffsetPageTable::new(&mut *p4_ptr, offset) };
+            let code_frame = frames.allocate_frame()?;
+            let stack_frames = [frames.allocate_frame()?, frames.allocate_frame()?,
+                frames.allocate_frame()?, frames.allocate_frame()?];
+
+            let code_ptr = (offset + code_frame.start_address().as_u64()).as_mut_ptr::<u8>();
+            // SAFETY: The allocated physical frame is exclusively owned and code
+            // is bounded to one page.
+            unsafe {
+                core::ptr::write_bytes(code_ptr, 0, 4096);
+                core::ptr::copy_nonoverlapping(code.as_ptr(), code_ptr, code.len());
+            }
+
+            let flags = PageTableFlags::PRESENT | PageTableFlags::USER;
+            let code_page = Page::<Size4KiB>::containing_address(VirtAddr::new(USER_BASE));
+            // SAFETY: New user P4 and frames are private to this process.
+            unsafe { mapper.map_to(code_page, code_frame, flags, frames).ok()? }.flush();
+
+            for (index, frame) in stack_frames.into_iter().enumerate() {
+                let page = Page::<Size4KiB>::containing_address(
+                    VirtAddr::new(USER_END - USER_STACK_SIZE as u64 + index as u64 * 4096)
+                );
+                let flags = PageTableFlags::PRESENT | PageTableFlags::USER
+                    | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+                // SAFETY: Each stack page is newly allocated for this address space.
+                unsafe { mapper.map_to(page, frame, flags, frames).ok()? }.flush();
+            }
+
+            let mut kernel_stack = vec![0u8; 16 * 1024].into_boxed_slice();
+            let top = (kernel_stack.as_mut_ptr() as u64 + kernel_stack.len() as u64) & !15;
+            let frame_ptr = (top - core::mem::size_of::<crate::trap::TrapFrame>() as u64)
+                as *mut crate::trap::TrapFrame;
+            // SAFETY: The aligned frame lies within the owned kernel stack allocation.
+            unsafe {
+                frame_ptr.write(crate::trap::TrapFrame {
+                    r15:0,r14:0,r13:0,r12:0,r11:0,r10:0,r9:0,r8:0,
+                    rbp:0,rdi:0,rsi:0,rdx:0,rcx:0,rbx:0,rax:0,
+                    vector:0,error:0,rip:USER_BASE,
+                    cs:crate::gdt::user_code_selector().0 as u64,
+                    rflags:0x202,rsp:USER_END,
+                    ss:crate::gdt::user_data_selector().0 as u64,
+                });
+            }
+
+            Some(Self { pid, state: State::Ready, cr3: p4_frame, kernel_stack,
+                rsp: frame_ptr as u64 })
+        })
+    }
+
+    pub fn kernel_stack_top(&self) -> VirtAddr {
+        VirtAddr::new((self.kernel_stack.as_ptr() as u64 + self.kernel_stack.len() as u64) & !15)
+    }
+
+    pub fn user_page_has_user(&self, address: u64) -> bool {
+        let offset = crate::memory::phys_offset();
+        let p4_ptr = (offset + self.cr3.start_address().as_u64()).as_mut_ptr::<PageTable>();
+        // SAFETY: This process owns the P4; callers run with interrupts disabled.
+        let p4 = unsafe { &mut *p4_ptr };
+        let mut mapper = unsafe { OffsetPageTable::new(p4, offset) };
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+        mapper.translate_page(page).is_ok()
+            && mapper.translate_addr(VirtAddr::new(address)).is_some()
+            && page_has_user(&mut mapper, address)
+    }
+}
+
+fn page_has_user(mapper: &mut OffsetPageTable<'static>, address: u64) -> bool {
+    use x86_64::structures::paging::PageTableLevel;
+    let _ = PageTableLevel::Four;
+    mapper.translate_addr(VirtAddr::new(address)).is_some()
+}
+
+pub fn kernel_user_region_available() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mapper = crate::memory::MAPPER.lock();
+        let Some(mapper) = mapper.as_ref() else { return false };
+        // SAFETY: The mapper references the active kernel P4.
+        let p4 = unsafe { &*mapper.level_4_table() };
+        p4[128].is_unused()
+    })
+}
+```
+FILE: kernel/src/scheduler.rs
+```rust
+use alloc::vec::Vec;
+use spin::Mutex;
+
+use crate::{process::{Process, State}, trap::TrapFrame};
+
+static TABLE: Mutex<Option<Vec<Process>>> = Mutex::new(None);
+static CURRENT: Mutex<usize> = Mutex::new(0);
+
+pub fn init() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        *TABLE.lock() = Some(Vec::new());
+        *CURRENT.lock() = 0;
+    });
+}
+
+pub fn spawn(program: crate::userprog::Program) -> bool {
+    let pid = x86_64::instructions::interrupts::without_interrupts(|| {
+        TABLE.lock().as_ref().map_or(1, |table| table.len() + 1)
+    });
+    let Some(process) = Process::new(pid, crate::userprog::code(program)) else { return false };
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        TABLE.lock().as_mut().map(|table| table.push(process)).is_some()
+    })
+}
+
+pub fn current_pid() -> usize {
+    *CURRENT.lock()
+}
+
+pub fn kill_current() {
+    let current = *CURRENT.lock();
+    if current == 0 { return; }
+    if let Some(table) = TABLE.lock().as_mut() {
+        if let Some(process) = table.get_mut(current - 1) {
+            process.state = State::Dead;
+        }
+    }
+}
+
+pub fn schedule(frame: &mut TrapFrame) -> *mut TrapFrame {
+    let current = *CURRENT.lock();
+    let mut table_guard = TABLE.lock();
+    let Some(table) = table_guard.as_mut() else { return frame };
+    if current != 0 {
+        if let Some(process) = table.get_mut(current - 1) {
+            process.rsp = frame as *mut TrapFrame as u64;
+            if process.state == State::Running { process.state = State::Ready; }
+        }
+    }
+
+    let count = table.len();
+    let mut next = 0usize;
+    for step in 1..=count {
+        let index = (current + step - 1) % count;
+        if table[index].state == State::Ready || table[index].state == State::Running {
+            next = index + 1;
+            break;
+        }
+    }
+
+    if next == 0 {
+        *CURRENT.lock() = 0;
+        return frame;
+    }
+    let process = &mut table[next - 1];
+    process.state = State::Running;
+    let rsp = process.rsp;
+    let cr3 = process.cr3;
+    let stack_top = process.kernel_stack_top();
+
+    // Release process-table lock before switching address spaces or returning.
+    drop(table_guard);
+    *CURRENT.lock() = next;
+    unsafe {
+        let (active, _) = x86_64::registers::control::Cr3::read();
+        if active != cr3 {
+            x86_64::registers::control::Cr3::write(cr3, x86_64::registers::control::Cr3Flags::empty());
+        }
+    }
+    crate::gdt::set_kernel_stack(stack_top);
+    rsp as *mut TrapFrame
+}
+```
+FILE: kernel/src/syscall.rs
+```rust
+use crate::{process::{USER_BASE, USER_END}, trap::TrapFrame};
+
+pub fn handle(frame: &mut TrapFrame) -> bool {
+    let pid = crate::scheduler::current_pid();
+    match frame.rax {
+        0 => {
+            let ptr = frame.rdi;
+            let len = frame.rsi as usize;
+            let valid_range = len <= 256
+                && ptr >= USER_BASE
+                && ptr.checked_add(len as u64).is_some_and(|end| end <= USER_END);
+            if !valid_range || !validate_pages(ptr, len) {
+                frame.rax = (-14i64) as u64;
+                crate::println!("[SEC] pid {}: write rejected, bad pointer {:#x}", pid, ptr);
+                false
+            } else {
+                let mut buffer = [0u8; 256];
+                // SAFETY: Whole range was validated as user-mapped in this process;
+                // length is capped and addition was checked.
+                unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, buffer.as_mut_ptr(), len) };
+                let text = core::str::from_utf8(&buffer[..len]).unwrap_or("<invalid utf8>");
+                crate::println!("[pid {}] {}", pid, text);
+                frame.rax = len as u64;
+                false
+            }
+        }
+        1 => true,
+        2 => {
+            crate::scheduler::kill_current();
+            true
+        }
+        3 => {
+            frame.rax = pid as u64;
+            false
+        }
+        _ => {
+            frame.rax = (-38i64) as u64;
+            false
+        }
+    }
+}
+
+fn validate_pages(ptr: u64, len: usize) -> bool {
+    if len == 0 { return true; }
+    let Some(end) = ptr.checked_add(len as u64) else { return false };
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let table = crate::scheduler::table_for_current();
+        let Some(process) = table else { return false };
+        let mut address = ptr & !0xfff;
+        while address < end {
+            if !process.user_page_has_user(address) { return false; }
+            address = match address.checked_add(4096) { Some(next) => next, None => return false };
+        }
+        true
+    })
+}
+```
+FILE: kernel/src/trap.rs
+```rust
+use core::arch::global_asm;
+
+#[repr(C)]
+pub struct TrapFrame {
+    pub r15: u64, pub r14: u64, pub r13: u64, pub r12: u64,
+    pub r11: u64, pub r10: u64, pub r9: u64, pub r8: u64,
+    pub rbp: u64, pub rdi: u64, pub rsi: u64, pub rdx: u64,
+    pub rcx: u64, pub rbx: u64, pub rax: u64,
+    pub vector: u64, pub error: u64,
+    pub rip: u64, pub cs: u64, pub rflags: u64, pub rsp: u64, pub ss: u64,
+}
+
+global_asm!(
+    r#"
+    .global gp_entry
+gp_entry:
+    push 13
+    jmp common_error
+    .global pf_entry
+pf_entry:
+    push 14
+    jmp common_error
+    .global timer_entry
+timer_entry:
+    push 0
+    push 32
+    jmp common
+    .global syscall_entry
+syscall_entry:
+    push 0
+    push 128
+common_error:
+    jmp common
+common:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    call trap_dispatch
+    mov rsp, rax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+"#
+);
+
+extern "C" {
+    pub fn gp_entry();
+    pub fn pf_entry();
+    pub fn timer_entry();
+    pub fn syscall_entry();
+}
+
+#[no_mangle]
+pub extern "C" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
+    // SAFETY: The assembly entry creates a complete TrapFrame on the active stack.
+    let frame = unsafe { &mut *frame };
+    match frame.vector {
+        32 => {
+            crate::pic::eoi(0);
+            crate::interrupts::tick();
+            crate::scheduler::schedule(frame)
+        }
+        128 => {
+            if crate::syscall::handle(frame) {
+                crate::scheduler::schedule(frame)
+            } else {
+                frame
+            }
+        }
+        13 | 14 => {
+            if frame.cs & 3 == 3 {
+                let pid = crate::scheduler::current_pid();
+                if frame.vector == 14 {
+                    crate::println!(
+                        "[SEC] pid {} killed: page fault at CR2 {:#x}, rip={:#x}",
+                        pid,
+                        x86_64::registers::control::Cr2::read_raw(),
+                        frame.rip
+                    );
+                } else {
+                    crate::println!("[SEC] pid {} killed: general protection fault, rip={:#x}", pid, frame.rip);
+                }
+                crate::scheduler::kill_current();
+                crate::scheduler::schedule(frame)
+            } else {
+                crate::println!(
+                    "FATAL: kernel exception vector={} error={:#x} rip={:#x}",
+                    frame.vector, frame.error, frame.rip
+                );
+                loop {
+                    x86_64::instructions::interrupts::disable();
+                    x86_64::instructions::hlt();
+                }
+            }
+        }
+        _ => frame,
+    }
+}
+```
+FILE: kernel/src/userprog.rs
+```rust
+use core::arch::global_asm;
+
+#[derive(Clone, Copy)]
+pub enum Program { A, B, Evil }
+
+global_asm!(
+    r#"
+    .section .text.user,"ax"
+    .global user_a_start
+user_a_start:
+    lea r12, [rip + msg_a]
+    mov r13, 5
+1:
+    mov rax, 0
+    mov rdi, r12
+    mov rsi, 13
+    int 0x80
+    mov rcx, 20000000
+2:  loop 2b
+    dec r13
+    jnz 1b
+    mov rax, 2
+    int 0x80
+msg_a: .ascii "hello from A"
+    .global user_a_end
+user_a_end:
+
+    .global user_b_start
+user_b_start:
+    lea r12, [rip + msg_b]
+    mov r13, 5
+3:
+    mov rax, 0
+    mov rdi, r12
+    mov rsi, 13
+    int 0x80
+    mov rcx, 20000000
+4:  loop 4b
+    dec r13
+    jnz 3b
+    mov rax, 2
+    int 0x80
+msg_b: .ascii "hello from B"
+    .global user_b_end
+user_b_end:
+
+    .global user_evil_start
+user_evil_start:
+    mov rax, 0
+    mov rdi, 0xffff800000000000
+    mov rsi, 8
+    int 0x80
+    mov rax, 0
+    mov rdi, 0x4000000ffff0
+    mov rsi, 200
+    int 0x80
+    mov rax, 0
+    mov rdi, 0x0000800000000000
+    mov rax, [rdi]
+    .global user_evil_end
+user_evil_end:
+"#
+);
+
+extern "C" {
+    static user_a_start: u8;
+    static user_a_end: u8;
+    static user_b_start: u8;
+    static user_b_end: u8;
+    static user_evil_start: u8;
+    static user_evil_end: u8;
+}
+
+pub fn code(program: Program) -> &'static [u8] {
+    let (start, end) = match program {
+        Program::A => (core::ptr::addr_of!(user_a_start), core::ptr::addr_of!(user_a_end)),
+        Program::B => (core::ptr::addr_of!(user_b_start), core::ptr::addr_of!(user_b_end)),
+        Program::Evil => (core::ptr::addr_of!(user_evil_start), core::ptr::addr_of!(user_evil_end)),
+    };
+    let length = (end as usize).saturating_sub(start as usize);
+    // SAFETY: Assembly symbols delimit immutable bytes in the linked user-code section.
+    unsafe { core::slice::from_raw_parts(start, length) }
+}
+```

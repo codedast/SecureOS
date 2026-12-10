@@ -1,0 +1,1421 @@
+Phase 5 of SecureOS: USER-SPACE DRIVERS + Rust userland. Same kernel deps (x86_64 0.15, spin 0.9, bootloader_api 0.11, linked_list_allocator 0.10). Do not ask questions; return complete files.
+
+GOAL: the keyboard and screen drivers leave the kernel and run as ring-3 processes. Hardware access is granted ONLY through capabilities. A crashing/malicious driver must not affect the kernel.
+
+A. Rust userland crate `user/` (add "user" to workspace members in root Cargo.toml — return root Cargo.toml).
+   - user/Cargo.toml: no dependencies. [[bin]] entries: display, kbd, hello, buggy. lib = src/lib.rs.
+   - user/link.ld: ENTRY(_start); place everything starting at 0x400000000000; separate PT_LOAD segments for .text (R X), .rodata (R), .data+.bss (R W), each 4 KiB aligned. Discard .eh_frame and comments.
+   - It is built by:  RUSTFLAGS="-C relocation-model=static -C link-arg=-T<abs path>/user/link.ld" cargo build -p user --release --target x86_64-unknown-none --target-dir target/user
+   - user/src/lib.rs (#![no_std]): raw syscall wrappers via inline asm `int 0x80` (rax=nr, rdi, rsi, rdx, r10; returns rax, rdx; clobbers nothing else since the kernel saves all regs); typed safe wrappers returning Result<u64, i64>; `pub fn print(cap, &str)`; a `entry!` macro that defines #[no_mangle] extern "C" fn _start() -> ! calling main then exit; #[panic_handler] that exits. Syscall numbers: 0 write(cap,ptr,len) 1 yield 2 exit 3 getpid 4 send(cap,ptr,len,grant) 5 recv(cap,ptr,len)->(n, cap) 6 cap_drop 7 cap_derive 8 port_in(cap,port)->byte 9 port_out(cap,port,val) 10 irq_wait(cap) 11 fb_info(cap,ptr) 12 fb_map(cap,vaddr)->len.
+   - user/src/font.rs: the 8x8 ASCII 0x20..0x7E FONT table (move it out of kernel/src/console.rs into kernel/src/font.rs; user/src/font.rs does `include!("../../kernel/src/font.rs");`, so kernel/src/font.rs must contain ONLY the `pub const FONT: [[u8; 8]; 95] = [...];` item). Return kernel/src/font.rs with the full table copied exactly from the console.rs below.
+   - bins:
+     * display (caps: h0 Framebuffer MAP, h1 Endpoint(DISPLAY) RECV): fb_info, fb_map at 0x4000_1000_0000, clear screen to dark green-ish background (so we SEE the handover), draw title "SecureOS display driver (user mode)", then loop: recv on h1; draw received bytes as text with cursor/newline/backspace(8)/scroll; if Empty -> yield. Bounds-check every pixel write against the mapped length.
+     * kbd (caps: h0 IoPort{0x60..0x60} IN, h1 Irq(1), h2 Endpoint(DISPLAY) SEND): loop irq_wait(h1) (Empty -> yield); port_in(h0, 0x60); scancode set 1 -> ASCII with shift (same table as kernel interrupts.rs); send 1-byte message to display.
+     * hello (caps: h0 Endpoint(DISPLAY) SEND): sends "hello from a Rust user program\n" and "type on the keyboard:\n", exits.
+     * buggy (caps: h0 IoPort{0x60} IN, h1 Endpoint(DISPLAY) SEND): sends "buggy driver: trying forbidden things\n"; port_in(h0, 0x64) (not covered -> Denied); port_out(h0, 0x60, 0xFF) (no OUT right -> Denied); then executes raw `in al, dx` with dx=0x64 directly in asm (IOPL=0 -> #GP -> killed). Must never reach: send "ESCAPED - SECURITY BUG".
+
+B. Kernel ELF loader (kernel/src/elf.rs): parse ELF64 x86_64 ET_EXEC only, little endian, all bounds checked with checked arithmetic (never trust the file). For each PT_LOAD: vaddr range must be inside the user region; reject segments that are both W and X (W^X); map pages with USER | (WRITABLE if W) | (NO_EXECUTE unless X); copy filesz bytes, zero the rest. Reject overlapping segments. Entry must be inside an X segment. Return entry point.
+   User region becomes 0x4000_0000_0000 .. 0x4000_2000_0000 (512 MiB, still P4 index 128). User stack 64 KiB ending at 0x4000_2000_0000. Framebuffer map window 0x4000_1000_0000.. must be in the region too.
+   Process::new(pid, elf: &[u8], caps) uses the loader. Binaries are embedded with include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/user/x86_64-unknown-none/release/<name>")). Delete kernel/src/userprog.rs and the asm programs.
+
+C. New capability objects/rights (cap.rs): rights add IN=16, OUT=32, MAP=64 (from_bits must accept bits 0..=6 only). Object::IoPort { base: u16, len: u16 }, Object::Irq(u8), Object::Framebuffer (single global framebuffer; kernel stores its phys addr + info).
+D. Syscalls (syscall.rs) 8..12, all with the same "[CAP] pid N: X denied: reason" logging and cap-first-then-pointer ordering:
+   8 port_in: IoPort + IN, port must be within [base, base+len) using checked math. Kernel performs `in`.
+   9 port_out: IoPort + OUT, same range check.
+   10 irq_wait: Irq(n) + RECV: if the kernel's pending flag for n is set, clear it and return 0, else Empty (-11, not logged).
+   11 fb_info(cap, ptr): Framebuffer (any rights); writes #[repr(C)] struct FbInfo { width, height, stride, bpp, format(0=Rgb,1=Bgr,2=U8), byte_len } (all u64) to a validated writable user pointer.
+   12 fb_map(cap, vaddr): Framebuffer + MAP; vaddr page aligned, whole range inside user region, every page currently unmapped; map the framebuffer's physical frames USER|WRITABLE|NO_EXECUTE into the CURRENT process only. Only one process may map it (track owner pid); second attempt -> Denied. Return byte_len.
+   Rights 16/32/64 for derive work as before (attenuation).
+E. Kernel IRQ1 handler: no longer decodes keys. It sets IRQ_PENDING[1] (AtomicBool) and sends EOI. It must NOT read port 0x60.
+F. Kernel console handoff: add console::release_screen() that permanently stops the kernel drawing on the framebuffer (kernel println! then goes to serial only) and returns the framebuffer physical address+info for the Framebuffer object. To get the physical address: translate the framebuffer's virtual start through the kernel mapper. The uptime readout also stops.
+G. main: after heap/scheduler init: create endpoint DISPLAY; release_screen; spawn display(pid1), kbd(pid2), hello(pid3), buggy(pid4) with the caps above; println "[ OK ] user-space drivers started". Keep self-tests.
+
+RULES: SAFETY comment on every unsafe; no unwrap/expect/panic in trap/syscall paths; lock order SCHEDULER -> ENDPOINTS; never print while holding locks.
+
+Return: Cargo.toml (root), user/Cargo.toml, user/link.ld, user/src/lib.rs, user/src/font.rs, user/src/bin/display.rs, kbd.rs, hello.rs, buggy.rs, kernel/src/font.rs, console.rs, cap.rs, elf.rs, process.rs, scheduler.rs, syscall.rs, interrupts.rs, main.rs.
+
+Current files:
+FILE: Cargo.toml
+```toml
+[workspace]
+members = ["kernel", "builder"]
+resolver = "2"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+```
+FILE: kernel/src/main.rs
+```rust
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+extern crate alloc;
+
+mod cap;
+mod console;
+mod gdt;
+mod heap;
+mod interrupts;
+mod ipc;
+mod memory;
+mod pic;
+mod process;
+mod scheduler;
+mod serial;
+mod syscall;
+mod trap;
+mod userprog;
+
+use bootloader_api::{
+    config::{BootloaderConfig, Mapping},
+    entry_point, BootInfo,
+};
+use core::{arch::asm, panic::PanicInfo};
+use x86_64::{
+    instructions::interrupts as cpu_interrupts,
+    registers::model_specific::{Efer, EferFlags},
+    VirtAddr,
+};
+
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
+
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    cpu_interrupts::disable();
+
+    serial::init();
+    serial_println!("SecureOS: serial initialized");
+
+    console::init(boot_info.framebuffer.take());
+    println!("[ OK ] Console initialized");
+
+    gdt::init();
+    println!("[ OK ] GDT + TSS loaded");
+
+    interrupts::init();
+    println!("[ OK ] IDT loaded");
+
+    let Some(physical_memory_offset) = boot_info.physical_memory_offset.into_option() else {
+        println!("[FAIL] Physical memory mapping missing");
+        halt_forever();
+    };
+    let boot_info: &'static BootInfo = boot_info;
+    memory::init(physical_memory_offset, &boot_info.memory_regions);
+    println!("[ OK ] Memory manager initialized");
+
+    pic::init();
+    println!("[ OK ] PIC + PIT initialized");
+
+    // SAFETY: The target CPU supports NX. Preserve the other EFER bits and
+    // enable NX before installing mappings that use the page-table NX bit.
+    unsafe {
+        Efer::update(|flags| flags.insert(EferFlags::NO_EXECUTE_ENABLE));
+    }
+
+    if !heap::init() {
+        println!("[FAIL] Kernel heap initialization failed");
+        halt_forever();
+    }
+    println!("[ OK ] Kernel heap initialized");
+
+    if !process::kernel_user_region_available() {
+        println!("[FAIL] Kernel P4 entry 128 is in use");
+        halt_forever();
+    }
+
+    scheduler::init();
+    let endpoint = ipc::create_endpoint();
+    let logger_caps = [
+        cap::Capability {
+            object: cap::Object::Console,
+            rights: cap::Rights::WRITE,
+        },
+        cap::Capability {
+            object: cap::Object::Endpoint(endpoint),
+            rights: cap::Rights::RECV,
+        },
+    ];
+    let client_caps = [
+        cap::Capability {
+            object: cap::Object::Endpoint(endpoint),
+            rights: cap::Rights::SEND | cap::Rights::GRANT,
+        },
+        cap::Capability {
+            object: cap::Object::Console,
+            rights: cap::Rights::WRITE,
+        },
+    ];
+    let spy_caps = [cap::Capability {
+        object: cap::Object::Endpoint(endpoint),
+        rights: cap::Rights::SEND,
+    }];
+    if !scheduler::spawn(userprog::Program::Logger, &logger_caps)
+        || !scheduler::spawn(userprog::Program::Client, &client_caps)
+        || !scheduler::spawn(userprog::Program::Intruder, &[])
+        || !scheduler::spawn(userprog::Program::Spy, &spy_caps)
+    {
+        println!("[FAIL] Unable to create user processes");
+        halt_forever();
+    }
+    println!("[ OK ] capability system online: 4 processes, 1 endpoint");
+
+    cpu_interrupts::int3();
+    println!("[ OK ] Breakpoint handled; execution continued");
+
+    for index in 0..3 {
+        match memory::allocate_frame() {
+            Some(frame) => println!(
+                "[ OK ] Frame {}: {:#x}",
+                index + 1,
+                frame.start_address().as_u64()
+            ),
+            None => println!("[FAIL] No usable physical frame available"),
+        }
+    }
+
+    let address = VirtAddr::new(kernel_main as *const () as usize as u64);
+    let physical = memory::MAPPER
+        .lock()
+        .as_ref()
+        .and_then(|mapper| memory::translate_addr(address, mapper));
+    match physical {
+        Some(physical) => println!(
+            "[ OK ] Virtual {:#x} -> physical {:#x}",
+            address.as_u64(),
+            physical.as_u64()
+        ),
+        None => println!("[FAIL] Virtual address is unmapped"),
+    }
+
+    println!("Type on the keyboard:");
+    cpu_interrupts::enable();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+fn halt_forever() -> ! {
+    cpu_interrupts::disable();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    cpu_interrupts::disable();
+    serial_println!("SecureOS panic: {}", info);
+    println!("SecureOS panic");
+    halt_forever()
+}
+```
+FILE: kernel/src/cap.rs
+```rust
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rights(u8);
+
+impl Rights {
+    pub const WRITE: Self = Self(1);
+    pub const SEND: Self = Self(2);
+    pub const RECV: Self = Self(4);
+    pub const GRANT: Self = Self(8);
+
+    /// Accepts only defined rights bits; any other bit set means the request is rejected.
+    pub const fn from_bits(bits: u64) -> Option<Self> {
+        if bits & !0xf != 0 { None } else { Some(Self(bits as u8)) }
+    }
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn contains(self, rights: Self) -> bool {
+        self.0 & rights.0 == rights.0
+    }
+
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        other.contains(self)
+    }
+}
+
+impl core::ops::BitOr for Rights {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Object {
+    Console,
+    Endpoint(usize),
+}
+
+#[derive(Clone, Copy)]
+pub struct Capability {
+    pub object: Object,
+    pub rights: Rights,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Console,
+    Endpoint,
+}
+
+#[derive(Clone, Copy)]
+pub enum CapError {
+    BadHandle,
+    Denied,
+    Full,
+    Empty,
+    Fault,
+    TooBig,
+}
+
+impl CapError {
+    pub const fn code(self) -> u64 {
+        let value: i64 = match self {
+            Self::BadHandle => -9,
+            Self::Denied => -1,
+            Self::Full => -24,
+            Self::Empty => -11,
+            Self::Fault => -14,
+            Self::TooBig => -7,
+        };
+        value as u64
+    }
+
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::BadHandle => "bad handle",
+            Self::Denied => "permission denied",
+            Self::Full => "full",
+            Self::Empty => "empty",
+            Self::Fault => "bad pointer",
+            Self::TooBig => "too large",
+        }
+    }
+}
+
+pub struct CapTable {
+    slots: [Option<Capability>; 16],
+}
+
+impl CapTable {
+    pub const fn new() -> Self {
+        Self { slots: [None; 16] }
+    }
+
+    pub fn insert(&mut self, capability: Capability) -> Option<u32> {
+        let index = self.slots.iter().position(Option::is_none)?;
+        self.slots[index] = Some(capability);
+        Some(index as u32)
+    }
+
+    pub fn get(&self, handle: u32) -> Result<Capability, CapError> {
+        self.slots
+            .get(handle as usize)
+            .copied()
+            .flatten()
+            .ok_or(CapError::BadHandle)
+    }
+
+    pub fn remove(&mut self, handle: u32) -> Result<Capability, CapError> {
+        self.slots
+            .get_mut(handle as usize)
+            .and_then(Option::take)
+            .ok_or(CapError::BadHandle)
+    }
+}
+
+pub fn check(
+    table: &CapTable,
+    handle: u32,
+    kind: ObjectKind,
+    needed: Rights,
+) -> Result<Capability, CapError> {
+    let capability = table.get(handle)?;
+    let matches_kind = matches!(
+        (kind, capability.object),
+        (ObjectKind::Console, Object::Console) | (ObjectKind::Endpoint, Object::Endpoint(_))
+    );
+    if !matches_kind || !capability.rights.contains(needed) {
+        return Err(CapError::Denied);
+    }
+    Ok(capability)
+}
+
+/// Decodes a handle from a 64-bit register without truncation. Out-of-range
+/// values map to u32::MAX, which is never a valid slot, so they cannot alias
+/// a real capability.
+pub const fn handle(raw: u64) -> u32 {
+    if raw > u32::MAX as u64 { u32::MAX } else { raw as u32 }
+}
+```
+FILE: kernel/src/process.rs
+```rust
+use alloc::{boxed::Box, vec};
+use x86_64::{
+    structures::paging::{
+        mapper::TranslateResult, FrameAllocator, Mapper, OffsetPageTable, Page, PageTable,
+        PageTableFlags, PhysFrame, Size4KiB, Translate,
+    },
+    VirtAddr,
+};
+
+use crate::{cap::{CapTable, Capability}, trap::TrapFrame};
+
+pub const USER_BASE: u64 = 0x4000_0000_0000;
+pub const USER_END: u64 = 0x4000_0010_0000;
+const USER_P4_INDEX: usize = 128;
+const PAGE_SIZE: usize = 4096;
+const USER_STACK_PAGES: usize = 4;
+const KERNEL_STACK_SIZE: usize = 16 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Ready,
+    Running,
+    Dead,
+}
+
+pub struct Process {
+    pub pid: usize,
+    pub state: State,
+    pub cr3: PhysFrame<Size4KiB>,
+    kernel_stack: Box<[u8]>,
+    pub rsp: u64,
+    pub caps: CapTable,
+}
+
+impl Process {
+    pub fn new(pid: usize, code: &[u8], caps: &[Capability]) -> Option<Self> {
+        if code.is_empty() || code.len() > PAGE_SIZE || caps.len() > 16 {
+            return None;
+        }
+
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let kernel_mapper = crate::memory::MAPPER.lock();
+            let kernel_p4 = kernel_mapper.as_ref()?.level_4_table();
+            if !kernel_p4[USER_P4_INDEX].is_unused() {
+                return None;
+            }
+
+            let mut frames = crate::memory::FRAMES.lock();
+            let frames = frames.as_mut()?;
+            let p4_frame = frames.allocate_frame()?;
+            let p4_ptr = (offset + p4_frame.start_address().as_u64()).as_mut_ptr::<PageTable>();
+
+            // SAFETY: This unused, aligned frame is covered by the physical map.
+            // The kernel mapper lock protects the source table, and the new P4
+            // is private and inactive. Only its reserved user slot is modified
+            // by the mappings below.
+            let mut mapper = unsafe {
+                p4_ptr.write(PageTable::new());
+                let p4 = &mut *p4_ptr;
+                for index in 0..512 {
+                    p4[index] = kernel_p4[index].clone();
+                }
+                OffsetPageTable::new(p4, offset)
+            };
+
+            let code_frame = frames.allocate_frame()?;
+            let code_ptr = (offset + code_frame.start_address().as_u64()).as_mut_ptr::<u8>();
+            // SAFETY: The frame is unused and direct-mapped; `code` fits in one
+            // page and does not overlap the destination.
+            unsafe {
+                core::ptr::write_bytes(code_ptr, 0, PAGE_SIZE);
+                core::ptr::copy_nonoverlapping(code.as_ptr(), code_ptr, code.len());
+            }
+
+            let user_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            let code_page = Page::<Size4KiB>::containing_address(VirtAddr::new(USER_BASE));
+            // SAFETY: This page is in the private user subtree and the code
+            // frame is owned exclusively by this process.
+            unsafe { mapper.map_to(code_page, code_frame, user_flags, frames).ok()? }.ignore();
+
+            let stack_base = USER_END - (USER_STACK_PAGES * PAGE_SIZE) as u64;
+            let stack_flags = user_flags | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+            for index in 0..USER_STACK_PAGES {
+                let frame = frames.allocate_frame()?;
+                let stack_ptr = (offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
+                let address = VirtAddr::new(stack_base + (index * PAGE_SIZE) as u64);
+                let page = Page::<Size4KiB>::containing_address(address);
+                // SAFETY: The unused frame is direct-mapped, and the target
+                // page is an unused page in this process's private user subtree.
+                unsafe {
+                    core::ptr::write_bytes(stack_ptr, 0, PAGE_SIZE);
+                    mapper.map_to(page, frame, stack_flags, frames).ok()?
+                }
+                .ignore();
+            }
+
+            let mut table = CapTable::new();
+            for capability in caps {
+                table.insert(*capability)?;
+            }
+
+            let mut kernel_stack = vec![0u8; KERNEL_STACK_SIZE].into_boxed_slice();
+            let top = (kernel_stack.as_mut_ptr() as usize + kernel_stack.len()) & !15;
+            let frame_ptr = (top - core::mem::size_of::<TrapFrame>()) as *mut TrapFrame;
+            // SAFETY: The aligned frame fits entirely within the owned stack
+            // allocation, which stays live for the lifetime of the process.
+            unsafe {
+                frame_ptr.write(TrapFrame {
+                    r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+                    rbp: 0, rdi: 0, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0,
+                    vector: 0, error: 0, rip: USER_BASE,
+                    cs: crate::gdt::user_code_selector().0 as u64,
+                    rflags: 0x202, rsp: USER_END,
+                    ss: crate::gdt::user_data_selector().0 as u64,
+                });
+            }
+
+            Some(Self {
+                pid,
+                state: State::Ready,
+                cr3: p4_frame,
+                kernel_stack,
+                rsp: frame_ptr as u64,
+                caps: table,
+            })
+        })
+    }
+
+    pub fn kernel_stack_top(&self) -> VirtAddr {
+        VirtAddr::new((self.kernel_stack.as_ptr() as u64 + self.kernel_stack.len() as u64) & !15)
+    }
+
+    pub fn user_page_has_user(&self, address: u64) -> bool {
+        self.user_page_has_flags(address, PageTableFlags::empty())
+    }
+
+    pub fn user_page_has_flags(&self, address: u64, required: PageTableFlags) -> bool {
+        if !(USER_BASE..USER_END).contains(&address) {
+            return false;
+        }
+
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let p4_ptr = (offset + self.cr3.start_address().as_u64()).as_mut_ptr::<PageTable>();
+            // SAFETY: The process owns this direct-mapped P4. On this single
+            // CPU, disabling interrupts excludes other software mapper access.
+            // The mapper is used only to inspect translations.
+            let mapper = unsafe { OffsetPageTable::new(&mut *p4_ptr, offset) };
+            matches!(
+                mapper.translate(VirtAddr::new(address)),
+                TranslateResult::Mapped { flags, .. }
+                    if flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                        && flags.contains(required)
+            )
+        })
+    }
+}
+
+pub fn kernel_user_region_available() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        crate::memory::MAPPER
+            .lock()
+            .as_ref()
+            .is_some_and(|mapper| mapper.level_4_table()[USER_P4_INDEX].is_unused())
+    })
+}
+```
+FILE: kernel/src/scheduler.rs
+```rust
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Mutex;
+use x86_64::{
+    instructions::interrupts,
+    registers::control::{Cr3, Cr3Flags},
+    structures::paging::{PhysFrame, Size4KiB},
+};
+
+use crate::{
+    cap::Capability,
+    process::{Process, State},
+    trap::TrapFrame,
+    userprog::{self, Program},
+};
+
+struct Scheduler {
+    table: Vec<Process>,
+    current: usize,
+}
+
+static SCHEDULER: Mutex<Option<Scheduler>> = Mutex::new(None);
+static IDLE_RSP: AtomicU64 = AtomicU64::new(0);
+static KERNEL_CR3: Mutex<Option<(PhysFrame<Size4KiB>, Cr3Flags)>> = Mutex::new(None);
+
+pub fn init() {
+    interrupts::without_interrupts(|| {
+        let mut scheduler = SCHEDULER.lock();
+        *KERNEL_CR3.lock() = Some(Cr3::read());
+        IDLE_RSP.store(0, Ordering::Relaxed);
+        *scheduler = Some(Scheduler {
+            table: Vec::new(),
+            current: 0,
+        });
+    });
+}
+
+pub fn spawn(program: Program, caps: &[Capability]) -> bool {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
+            return false;
+        };
+        let pid = scheduler.table.len() + 1;
+        let Some(process) = Process::new(pid, userprog::code(program), caps) else {
+            return false;
+        };
+        scheduler.table.push(process);
+        true
+    })
+}
+
+pub fn with_current<R>(f: impl FnOnce(&Process) -> R) -> Option<R> {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        let process = scheduler.table.get(scheduler.current.checked_sub(1)?)?;
+        if process.state != State::Running {
+            return None;
+        }
+        Some(f(process))
+    })
+}
+
+pub fn with_current_mut<R>(f: impl FnOnce(&mut Process) -> R) -> Option<R> {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut()?;
+        let process = scheduler.table.get_mut(scheduler.current.checked_sub(1)?)?;
+        if process.state != State::Running {
+            return None;
+        }
+        Some(f(process))
+    })
+}
+
+pub fn current_pid() -> usize {
+    with_current(|process| process.pid).unwrap_or(0)
+}
+
+pub fn kill_current() {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        if let Some(scheduler) = guard.as_mut() {
+            if scheduler.current != 0 {
+                if let Some(process) = scheduler.table.get_mut(scheduler.current - 1) {
+                    process.state = State::Dead;
+                }
+            }
+        }
+    });
+}
+
+pub fn schedule(frame: &mut TrapFrame) -> *mut TrapFrame {
+    let mut guard = SCHEDULER.lock();
+    let Some(scheduler) = guard.as_mut() else {
+        return frame;
+    };
+    let current = scheduler.current;
+    let rsp = frame as *mut TrapFrame as u64;
+    if current == 0 {
+        IDLE_RSP.store(rsp, Ordering::Relaxed);
+    } else if let Some(process) = scheduler.table.get_mut(current - 1) {
+        if process.state == State::Running {
+            process.rsp = rsp;
+            process.state = State::Ready;
+        }
+    }
+
+    let count = scheduler.table.len();
+    let next = if count == 0 {
+        None
+    } else {
+        (0..count)
+            .map(|step| (current + step) % count)
+            .find(|&index| scheduler.table[index].state == State::Ready)
+    };
+    let kernel_cr3 = *KERNEL_CR3.lock();
+    let Some((kernel_frame, kernel_flags)) = kernel_cr3 else {
+        return frame;
+    };
+
+    let (next_rsp, next_cr3, next_stack) = if let Some(index) = next {
+        let process = &mut scheduler.table[index];
+        process.state = State::Running;
+        scheduler.current = process.pid;
+        (process.rsp, process.cr3, Some(process.kernel_stack_top()))
+    } else {
+        let idle_rsp = IDLE_RSP.load(Ordering::Relaxed);
+        if idle_rsp == 0 {
+            return frame;
+        }
+        scheduler.current = 0;
+        (idle_rsp, kernel_frame, None)
+    };
+    drop(guard);
+
+    if Cr3::read() != (next_cr3, kernel_flags) {
+        // SAFETY: Both roots share the kernel mappings, including this code
+        // and both stacks. The selected root remains live and interrupts are off.
+        unsafe { Cr3::write(next_cr3, kernel_flags) };
+    }
+    if let Some(stack_top) = next_stack {
+        crate::gdt::set_kernel_stack(stack_top);
+    }
+    next_rsp as *mut TrapFrame
+}
+```
+FILE: kernel/src/syscall.rs
+```rust
+use crate::{
+    cap::{self, CapError, Capability, Object, ObjectKind, Rights},
+    process::{USER_BASE, USER_END},
+    scheduler,
+    trap::TrapFrame,
+};
+
+const MAX_WRITE: usize = 256;
+const MAX_MESSAGE: usize = 64;
+
+fn report(pid: usize, syscall: &str, error: CapError) {
+    crate::println!(
+        "[CAP] pid {}: {} denied: {}",
+        pid,
+        syscall,
+        error.reason()
+    );
+}
+
+fn fail(frame: &mut TrapFrame, pid: usize, syscall: &str, error: CapError) {
+    if !matches!(error, CapError::Empty) {
+        report(pid, syscall, error);
+    }
+    frame.rax = error.code();
+}
+
+pub fn handle(frame: &mut TrapFrame) -> bool {
+    let pid = scheduler::current_pid();
+    match frame.rax {
+        0 => {
+            let capability = scheduler::with_current(|process| {
+                cap::check(&process.caps, cap::handle(frame.rdi), ObjectKind::Console, Rights::WRITE)
+            });
+            let capability = match capability {
+                Some(Ok(capability)) => capability,
+                Some(Err(error)) => {
+                    fail(frame, pid, "write", error);
+                    return false;
+                }
+                None => {
+                    fail(frame, pid, "write", CapError::BadHandle);
+                    return false;
+                }
+            };
+            let _ = capability;
+            let len = frame.rdx as usize;
+            let ptr = frame.rsi;
+            if len > MAX_WRITE || !validate_pages(ptr, len, false) {
+                fail(frame, pid, "write", if len > MAX_WRITE { CapError::TooBig } else { CapError::Fault });
+                return false;
+            }
+            let mut buffer = [0u8; MAX_WRITE];
+            if len != 0 {
+                // SAFETY: Every page in this bounded user range was validated
+                // as present and user-accessible for the current process.
+                unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, buffer.as_mut_ptr(), len) };
+            }
+            let text = core::str::from_utf8(&buffer[..len]).unwrap_or("<invalid utf8>");
+            crate::println!("[pid {}] {}", pid, text);
+            frame.rax = len as u64;
+            false
+        }
+        1 => {
+            frame.rax = 0;
+            true
+        }
+        2 => {
+            scheduler::kill_current();
+            true
+        }
+        3 => {
+            frame.rax = pid as u64;
+            false
+        }
+        4 => {
+            let len = frame.rdx as usize;
+            if len > MAX_MESSAGE {
+                fail(frame, pid, "send", CapError::TooBig);
+                return false;
+            }
+            if !validate_pages(frame.rsi, len, false) {
+                fail(frame, pid, "send", CapError::Fault);
+                return false;
+            }
+
+            let checked = scheduler::with_current(|process| {
+                let endpoint = cap::check(&process.caps, cap::handle(frame.rdi), ObjectKind::Endpoint, Rights::SEND)?;
+                let delegated = if frame.r10 == u64::MAX {
+                    None
+                } else {
+                    if !endpoint.rights.contains(Rights::GRANT) {
+                        return Err(CapError::Denied);
+                    }
+                    Some(process.caps.get(cap::handle(frame.r10))?)
+                };
+                Ok((endpoint, delegated))
+            });
+            let (endpoint, delegated) = match checked {
+                Some(Ok(value)) => value,
+                Some(Err(error)) => {
+                    fail(frame, pid, "send", error);
+                    return false;
+                }
+                None => {
+                    fail(frame, pid, "send", CapError::BadHandle);
+                    return false;
+                }
+            };
+            let Object::Endpoint(id) = endpoint.object else {
+                fail(frame, pid, "send", CapError::Denied);
+                return false;
+            };
+            let mut data = [0u8; MAX_MESSAGE];
+            if len != 0 {
+                // SAFETY: The requested bounded source range passed per-page
+                // user mapping validation before this copy.
+                unsafe { core::ptr::copy_nonoverlapping(frame.rsi as *const u8, data.as_mut_ptr(), len) };
+            }
+            match crate::ipc::send(id, &data[..len], delegated, pid) {
+                Ok(()) => frame.rax = 0,
+                Err(error) => fail(frame, pid, "send", error),
+            }
+            false
+        }
+        5 => {
+            let len = frame.rdx as usize;
+            let endpoint = scheduler::with_current(|process| {
+                cap::check(&process.caps, cap::handle(frame.rdi), ObjectKind::Endpoint, Rights::RECV)
+            });
+            let endpoint = match endpoint {
+                Some(Ok(capability)) => capability,
+                Some(Err(error)) => {
+                    fail(frame, pid, "recv", error);
+                    return false;
+                }
+                None => {
+                    fail(frame, pid, "recv", CapError::BadHandle);
+                    return false;
+                }
+            };
+            let Object::Endpoint(id) = endpoint.object else {
+                fail(frame, pid, "recv", CapError::Denied);
+                return false;
+            };
+            if !validate_pages(frame.rsi, len, true) {
+                fail(frame, pid, "recv", CapError::Fault);
+                return false;
+            }
+            let mut message = match crate::ipc::recv(id) {
+                Ok(message) => message,
+                Err(error) => {
+                    fail(frame, pid, "recv", error);
+                    return false;
+                }
+            };
+            let cap_handle = if let Some(capability) = message.cap.take() {
+                match scheduler::with_current_mut(|process| process.caps.insert(capability)) {
+                    Some(Some(handle)) => handle as u64,
+                    _ => {
+                        fail(frame, pid, "recv", CapError::Full);
+                        return false;
+                    }
+                }
+            } else {
+                u64::MAX
+            };
+            let count = core::cmp::min(len, message.len);
+            if count != 0 {
+                // SAFETY: The destination range was validated as user-writable
+                // page by page before consuming the message.
+                unsafe { core::ptr::copy_nonoverlapping(message.data.as_ptr(), frame.rsi as *mut u8, count) };
+            }
+            frame.rax = count as u64;
+            frame.rdx = cap_handle;
+            false
+        }
+        6 => {
+            let result = scheduler::with_current_mut(|process| process.caps.remove(cap::handle(frame.rdi)));
+            match result {
+                Some(Ok(_)) => frame.rax = 0,
+                Some(Err(error)) => fail(frame, pid, "cap_drop", error),
+                None => fail(frame, pid, "cap_drop", CapError::BadHandle),
+            }
+            false
+        }
+        7 => {
+            let result = scheduler::with_current_mut(|process| {
+                let source = process.caps.get(cap::handle(frame.rdi))?;
+                let rights = Rights::from_bits(frame.rsi).ok_or(CapError::Denied)?;
+                if !rights.is_subset_of(source.rights) {
+                    return Err(CapError::Denied);
+                }
+                process.caps.insert(Capability { object: source.object, rights }).ok_or(CapError::Full)
+            });
+            match result {
+                Some(Ok(handle)) => frame.rax = handle as u64,
+                Some(Err(error)) => fail(frame, pid, "cap_derive", error),
+                None => fail(frame, pid, "cap_derive", CapError::BadHandle),
+            }
+            false
+        }
+        _ => {
+            frame.rax = (-38i64) as u64;
+            false
+        }
+    }
+}
+
+fn validate_pages(ptr: u64, len: usize, writable: bool) -> bool {
+    let Some(end) = ptr.checked_add(len as u64) else {
+        return false;
+    };
+    if len > 0 && (!(USER_BASE..USER_END).contains(&ptr) || end > USER_END) {
+        return false;
+    }
+    scheduler::with_current(|process| {
+        if len == 0 {
+            return true;
+        }
+        let required = if writable {
+            x86_64::structures::paging::PageTableFlags::WRITABLE
+        } else {
+            x86_64::structures::paging::PageTableFlags::empty()
+        };
+        let mut page = ptr & !0xfff;
+        while page < end {
+            if !process.user_page_has_flags(page, required) {
+                return false;
+            }
+            page += 4096;
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+```
+FILE: kernel/src/interrupts.rs
+```rust
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use spin::Lazy;
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
+
+static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
+    let mut idt = InterruptDescriptorTable::new();
+    idt.breakpoint.set_handler_fn(breakpoint_handler);
+    // SAFETY: The configured IST index has a dedicated, permanent stack.
+    unsafe {
+        idt.double_fault
+            .set_handler_fn(double_fault_handler)
+            .set_stack_index(crate::gdt::double_fault_ist_index());
+        idt.general_protection_fault.set_handler_addr(x86_64::VirtAddr::new(crate::trap::gp_entry as *const () as usize as u64));
+        idt.page_fault.set_handler_addr(x86_64::VirtAddr::new(crate::trap::pf_entry as *const () as usize as u64));
+        idt[32].set_handler_addr(x86_64::VirtAddr::new(crate::trap::timer_entry as *const () as usize as u64));
+        idt[0x80]
+            .set_handler_addr(x86_64::VirtAddr::new(crate::trap::syscall_entry as *const () as usize as u64))
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+    }
+    idt[33].set_handler_fn(keyboard_handler);
+    idt
+});
+
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static SHIFT: AtomicBool = AtomicBool::new(false);
+
+pub fn init() {
+    IDT.load();
+}
+
+pub fn tick() {
+    let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if ticks % 100 == 0 {
+        crate::console::try_write_uptime(ticks / 100);
+    }
+}
+
+extern "x86-interrupt" fn breakpoint_handler(_frame: InterruptStackFrame) {
+    crate::println!("[ OK ] Breakpoint exception handled");
+}
+
+extern "x86-interrupt" fn double_fault_handler(
+    _frame: InterruptStackFrame,
+    _error_code: u64,
+) -> ! {
+    crate::println!("FATAL: double fault");
+    halt_forever()
+}
+
+extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
+    // SAFETY: IRQ1 indicates a PS/2 byte is available at the controller data port.
+    let code = unsafe { read_port(0x60) };
+    keyboard_byte(code);
+    crate::pic::eoi(1);
+}
+
+fn keyboard_byte(code: u8) {
+    if code == 0x2a || code == 0x36 {
+        SHIFT.store(true, Ordering::Relaxed);
+        return;
+    }
+    if code == 0xaa || code == 0xb6 {
+        SHIFT.store(false, Ordering::Relaxed);
+        return;
+    }
+    if code & 0x80 != 0 {
+        return;
+    }
+    let shifted = SHIFT.load(Ordering::Relaxed);
+    let ch = match code {
+        0x02..=0x0b => {
+            const NORMAL: &[u8] = b"1234567890";
+            const UPPER: &[u8] = b"!@#$%^&*()";
+            Some(if shifted { UPPER[(code - 2) as usize] } else { NORMAL[(code - 2) as usize] })
+        }
+        0x10..=0x19 => Some(letter(code, b"qwertyuiop", shifted)),
+        0x1e..=0x26 => Some(letter(code, b"asdfghjkl", shifted)),
+        0x2c..=0x32 => Some(letter(code, b"zxcvbnm", shifted)),
+        0x39 => Some(b' '),
+        0x1c => Some(b'\n'),
+        0x0e => Some(8),
+        _ => None,
+    };
+    if let Some(byte) = ch {
+        crate::print!("{}", byte as char);
+    }
+}
+
+fn letter(code: u8, keys: &[u8], shifted: bool) -> u8 {
+    let base = match code {
+        0x10..=0x19 => 0x10,
+        0x1e..=0x26 => 0x1e,
+        _ => 0x2c,
+    };
+    let byte = keys[(code - base) as usize];
+    if shifted { byte.to_ascii_uppercase() } else { byte }
+}
+
+fn halt_forever() -> ! {
+    x86_64::instructions::interrupts::disable();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+/// The caller must have I/O permission and own the port.
+unsafe fn read_port(port: u16) -> u8 {
+    let value: u8;
+    // SAFETY: The caller guarantees ownership and permission for this device port.
+    unsafe {
+        core::arch::asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}
+```
+FILE: kernel/src/console.rs
+```rust
+use bootloader_api::info::{FrameBuffer, PixelFormat};
+use core::fmt::{self, Write};
+use spin::Mutex;
+
+const SCALE: usize = 2;
+const CELL_W: usize = 8 * SCALE;
+const CELL_H: usize = 8 * SCALE;
+const FG: [u8; 3] = [230, 235, 240];
+const BG: [u8; 3] = [8, 16, 32];
+
+static CONSOLE: Mutex<Option<Console>> = Mutex::new(None);
+
+struct StackStr {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackStr {
+    fn new() -> Self {
+        Self {
+            buf: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // SAFETY: `write_str` only copies bytes from valid UTF-8 strings, and
+        // `len` is advanced only by the number of copied bytes.
+        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
+    }
+}
+
+impl Write for StackStr {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let available = self.buf.len().saturating_sub(self.len);
+        let count = text.len().min(available);
+        self.buf[self.len..self.len + count].copy_from_slice(&text.as_bytes()[..count]);
+        self.len += count;
+        Ok(())
+    }
+}
+
+struct Console {
+    buffer: &'static mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bpp: usize,
+    format: PixelFormat,
+    column: usize,
+    row: usize,
+}
+
+pub fn init(framebuffer: Option<FrameBuffer>) {
+    let Some(framebuffer) = framebuffer else {
+        return;
+    };
+    let info = framebuffer.info();
+    let buffer = framebuffer.into_buffer();
+    let mut console = Console {
+        buffer,
+        width: info.width,
+        height: info.height,
+        stride: info.stride,
+        bpp: info.bytes_per_pixel,
+        format: info.pixel_format,
+        column: 0,
+        row: 0,
+    };
+    console.clear();
+    *CONSOLE.lock() = Some(console);
+}
+
+pub fn _print(args: fmt::Arguments<'_>) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(console) = CONSOLE.lock().as_mut() {
+            let _ = console.write_fmt(args);
+        }
+    });
+}
+
+pub fn try_write_uptime(seconds: u64) {
+    if let Some(mut guard) = CONSOLE.try_lock() {
+        if let Some(console) = guard.as_mut() {
+            let mut text = StackStr::new();
+            let _ = write!(&mut text, "uptime: {} s", seconds);
+            console.write_top_right(text.as_str());
+        }
+    }
+}
+
+impl Console {
+    fn valid(&self) -> bool {
+        self.bpp != 0
+            && self.width <= self.stride
+            && matches!(self.format, PixelFormat::Rgb | PixelFormat::Bgr | PixelFormat::U8)
+            && self.buffer.len()
+                >= self
+                    .stride
+                    .saturating_mul(self.bpp)
+                    .saturating_mul(self.height)
+    }
+
+    fn clear(&mut self) {
+        if !self.valid() {
+            return;
+        }
+        for y in 0..self.height {
+            for x in 0..self.width {
+                self.pixel(x, y, BG);
+            }
+        }
+    }
+
+    fn pixel(&mut self, x: usize, y: usize, color: [u8; 3]) {
+        if !self.valid() || x >= self.width || y >= self.height {
+            return;
+        }
+        let Some(offset) = y
+            .checked_mul(self.stride)
+            .and_then(|v| v.checked_add(x))
+            .and_then(|v| v.checked_mul(self.bpp))
+        else {
+            return;
+        };
+        let Some(end) = offset.checked_add(self.bpp) else {
+            return;
+        };
+        if end > self.buffer.len() {
+            return;
+        }
+        match self.format {
+            PixelFormat::Rgb if self.bpp >= 3 => {
+                self.buffer[offset..offset + 3].copy_from_slice(&color)
+            }
+            PixelFormat::Bgr if self.bpp >= 3 => {
+                self.buffer[offset] = color[2];
+                self.buffer[offset + 1] = color[1];
+                self.buffer[offset + 2] = color[0];
+            }
+            PixelFormat::U8 => {
+                self.buffer[offset] =
+                    ((color[0] as u16 + color[1] as u16 + color[2] as u16) / 3) as u8
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_char(&mut self, byte: u8) {
+        let glyph = FONT
+            .get(byte.saturating_sub(0x20) as usize)
+            .copied()
+            .unwrap_or([0; 8]);
+        let x0 = self.column.saturating_mul(CELL_W);
+        let y0 = self.row.saturating_mul(CELL_H);
+        for gy in 0..8 {
+            for gx in 0..8 {
+                let color = if glyph[gy] & (0x80 >> gx) != 0 {
+                    FG
+                } else {
+                    BG
+                };
+                for sy in 0..SCALE {
+                    for sx in 0..SCALE {
+                        self.pixel(x0 + gx * SCALE + sx, y0 + gy * SCALE + sy, color);
+                    }
+                }
+            }
+        }
+        self.column += 1;
+        if self.column >= self.width / CELL_W {
+            self.newline();
+        }
+    }
+
+    fn newline(&mut self) {
+        self.column = 0;
+        self.row += 1;
+        if self.row >= self.height / CELL_H {
+            self.scroll();
+            self.row = (self.height / CELL_H).saturating_sub(1);
+        }
+    }
+
+    fn scroll(&mut self) {
+        if !self.valid() || self.height < CELL_H {
+            return;
+        }
+        let row_bytes = self.stride.saturating_mul(self.bpp);
+        let shift = CELL_H.saturating_mul(row_bytes);
+        let len = row_bytes.saturating_mul(self.height).min(self.buffer.len());
+        if shift >= len {
+            self.clear();
+            return;
+        }
+        self.buffer.copy_within(shift..len, 0);
+        for y in self.height - CELL_H..self.height {
+            for x in 0..self.width {
+                self.pixel(x, y, BG);
+            }
+        }
+    }
+
+    fn write_top_right(&mut self, text: &str) {
+        let count = text.len().min(self.width / CELL_W);
+        let start = self.width / CELL_W - count;
+        for (i, byte) in text.bytes().take(count).enumerate() {
+            let glyph = FONT
+                .get(byte.saturating_sub(0x20) as usize)
+                .copied()
+                .unwrap_or([0; 8]);
+            for gy in 0..8 {
+                for gx in 0..8 {
+                    let color = if glyph[gy] & (0x80 >> gx) != 0 {
+                        FG
+                    } else {
+                        BG
+                    };
+                    for sy in 0..SCALE {
+                        for sx in 0..SCALE {
+                            self.pixel(
+                                (start + i) * CELL_W + gx * SCALE + sx,
+                                gy * SCALE + sy,
+                                color,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Write for Console {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            match byte {
+                b'\n' => self.newline(),
+                b'\r' => self.column = 0,
+                8 | 127 => {
+                    if self.column > 0 {
+                        self.column -= 1;
+                        self.draw_char(b' ');
+                        self.column = self.column.saturating_sub(1);
+                    }
+                }
+                0x20..=0x7e => self.draw_char(byte),
+                _ => self.draw_char(b'?'),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            $crate::console::_print(core::format_args!($($arg)*));
+            $crate::serial::_print(core::format_args!($($arg)*));
+        });
+    }};
+}
+
+#[macro_export]
+macro_rules! println {
+    () => ($crate::print!("\n"));
+    ($fmt:expr) => ($crate::print!(concat!($fmt, "\n")));
+    ($fmt:expr, $($arg:tt)*) => ($crate::print!(concat!($fmt, "\n"), $($arg)*));
+}
+
+// Public-domain IBM/VGA-compatible 8x8 glyphs, ASCII 0x20..=0x7e.
+// Each row is MSB-left.
+const FONT: [[u8; 8]; 95] = [
+    [0,0,0,0,0,0,0,0],[0x18,0x18,0x18,0x18,0x18,0,0x18,0],[0x6c,0x6c,0x24,0,0,0,0,0],
+    [0x6c,0x6c,0xfe,0x6c,0xfe,0x6c,0x6c,0],[0x10,0x7c,0xd0,0x7c,0x16,0x7c,0x10,0],
+    [0x62,0x66,0x0c,0x18,0x30,0x66,0x46,0],[0x38,0x6c,0x38,0x76,0xdc,0xcc,0x76,0],[0x18,0x18,0x30,0,0,0,0,0],
+    [0x0c,0x18,0x30,0x30,0x30,0x18,0x0c,0],[0x30,0x18,0x0c,0x0c,0x0c,0x18,0x30,0],
+    [0,0x66,0x3c,0xff,0x3c,0x66,0,0],[0,0x18,0x18,0x7e,0x18,0x18,0,0],[0,0,0,0,0,0x18,0x18,0x30],
+    [0,0,0,0x7e,0,0,0,0],[0,0,0,0,0,0x18,0x18,0],[0x06,0x0c,0x18,0x30,0x60,0xc0,0x80,0],
+    [0x7c,0xc6,0xce,0xde,0xf6,0xe6,0x7c,0],[0x18,0x38,0x18,0x18,0x18,0x18,0x7e,0],[0x7c,0xc6,0x06,0x1c,0x70,0xc0,0xfe,0],
+    [0x7c,0xc6,0x06,0x3c,0x06,0xc6,0x7c,0],[0x1c,0x3c,0x6c,0xcc,0xfe,0x0c,0x1e,0],[0xfe,0xc0,0xfc,0x06,0x06,0xc6,0x7c,0],
+    [0x38,0x60,0xc0,0xfc,0xc6,0xc6,0x7c,0],[0xfe,0xc6,0x0c,0x18,0x30,0x30,0x30,0],[0x7c,0xc6,0xc6,0x7c,0xc6,0xc6,0x7c,0],
+    [0x7c,0xc6,0xc6,0x7e,0x06,0x0c,0x78,0],[0,0x18,0x18,0,0,0x18,0x18,0],[0,0x18,0x18,0,0,0x18,0x18,0x30],
+    [0x0e,0x18,0x30,0x60,0x30,0x18,0x0e,0],[0,0,0x7e,0,0x7e,0,0,0],[0x70,0x18,0x0c,0x06,0x0c,0x18,0x70,0],
+    [0x7c,0xc6,0x0c,0x18,0x18,0,0x18,0],[0x7c,0xc6,0xde,0xde,0xde,0xc0,0x78,0],[0x38,0x6c,0xc6,0xc6,0xfe,0xc6,0xc6,0],
+    [0xfc,0x66,0x66,0x7c,0x66,0x66,0xfc,0],[0x3c,0x66,0xc0,0xc0,0xc0,0x66,0x3c,0],[0xf8,0x6c,0x66,0x66,0x66,0x6c,0xf8,0],
+    [0xfe,0x62,0x68,0x78,0x68,0x62,0xfe,0],[0xfe,0x62,0x68,0x78,0x68,0x60,0xf0,0],[0x3c,0x66,0xc0,0xc0,0xce,0x66,0x3e,0],
+    [0xc6,0xc6,0xc6,0xfe,0xc6,0xc6,0xc6,0],[0x3c,0x18,0x18,0x18,0x18,0x18,0x3c,0],[0x1e,0x0c,0x0c,0x0c,0xcc,0xcc,0x78,0],
+    [0xe6,0x66,0x6c,0x78,0x6c,0x66,0xe6,0],[0xf0,0x60,0x60,0x60,0x62,0x66,0xfe,0],[0xc6,0xee,0xfe,0xfe,0xd6,0xc6,0xc6,0],
+    [0xc6,0xe6,0xf6,0xde,0xce,0xc6,0xc6,0],[0x7c,0xc6,0xc6,0xc6,0xc6,0xc6,0x7c,0],[0xfc,0x66,0x66,0x7c,0x60,0x60,0xf0,0],
+    [0x7c,0xc6,0xc6,0xc6,0xd6,0xcc,0x7a,0],[0xfc,0x66,0x66,0x7c,0x6c,0x66,0xe6,0],[0x7c,0xc6,0xe0,0x7c,0x06,0xc6,0x7c,0],
+    [0x7e,0x7e,0x5a,0x18,0x18,0x18,0x3c,0],[0xc6,0xc6,0xc6,0xc6,0xc6,0xc6,0x7c,0],[0xc6,0xc6,0xc6,0xc6,0xc6,0x6c,0x38,0],
+    [0xc6,0xc6,0xc6,0xd6,0xfe,0xee,0xc6,0],[0xc6,0xc6,0x6c,0x38,0x6c,0xc6,0xc6,0],[0x66,0x66,0x66,0x3c,0x18,0x18,0x3c,0],
+    [0xfe,0xc6,0x8c,0x18,0x32,0x66,0xfe,0],[0x3c,0x30,0x30,0x30,0x30,0x30,0x3c,0],[0xc0,0x60,0x30,0x18,0x0c,0x06,0x02,0],
+    [0x3c,0x0c,0x0c,0x0c,0x0c,0x0c,0x3c,0],[0x10,0x38,0x6c,0xc6,0,0,0,0],[0,0,0,0,0,0,0,0xff],
+    [0x30,0x18,0x0c,0,0,0,0,0],[0,0,0x78,0x0c,0x7c,0xcc,0x76,0],[0xe0,0x60,0x60,0x7c,0x66,0x66,0xdc,0],
+    [0,0,0x7c,0xc6,0xc0,0xc6,0x7c,0],[0x1c,0x0c,0x0c,0x7c,0xcc,0xcc,0x76,0],[0,0,0x7c,0xc6,0xfe,0xc0,0x7c,0],
+    [0x38,0x6c,0x60,0xf8,0x60,0x60,0xf0,0],[0,0,0x76,0xcc,0xcc,0x7c,0x0c,0xf8],[0xe0,0x60,0x6c,0x76,0x66,0x66,0xe6,0],
+    [0x18,0,0x38,0x18,0x18,0x18,0x3c,0],[0x0c,0,0x1c,0x0c,0x0c,0xcc,0xcc,0x78],[0xe0,0x60,0x66,0x6c,0x78,0x6c,0xe6,0],
+    [0x38,0x18,0x18,0x18,0x18,0x18,0x3c,0],[0,0,0xec,0xfe,0xd6,0xd6,0xc6,0],[0,0,0xdc,0x66,0x66,0x66,0x66,0],
+    [0,0,0x7c,0xc6,0xc6,0xc6,0x7c,0],[0,0,0xdc,0x66,0x66,0x7c,0x60,0xf0],[0,0,0x76,0xcc,0xcc,0x7c,0x0c,0x1e],
+    [0,0,0xdc,0x76,0x66,0x60,0xf0,0],[0,0,0x7e,0xc0,0x7c,0x06,0xfc,0],[0x10,0x30,0x7c,0x30,0x30,0x36,0x1c,0],
+    [0,0,0xcc,0xcc,0xcc,0xcc,0x76,0],[0,0,0xc6,0xc6,0xc6,0x6c,0x38,0],[0,0,0xc6,0xd6,0xd6,0xfe,0x6c,0],
+    [0,0,0xc6,0x6c,0x38,0x6c,0xc6,0],[0,0,0xc6,0xc6,0xc6,0x7e,0x06,0xfc],[0,0,0xfe,0x8c,0x18,0x32,0xfe,0],
+    [0x0e,0x18,0x18,0x70,0x18,0x18,0x0e,0],[0x18,0x18,0x18,0,0x18,0x18,0x18,0],[0x70,0x18,0x18,0x0e,0x18,0x18,0x70,0],
+    [0x76,0xdc,0,0,0,0,0,0],
+];
+```
+FILE: kernel/src/ipc.rs
+```rust
+use alloc::{collections::VecDeque, vec::Vec};
+use spin::Mutex;
+
+use crate::{
+    cap::{CapError, Capability},
+};
+
+const QUEUE_CAPACITY: usize = 8;
+
+pub struct Message {
+    pub data: [u8; 64],
+    pub len: usize,
+    pub cap: Option<Capability>,
+    pub sender: usize,
+}
+
+pub struct Endpoint {
+    queue: VecDeque<Message>,
+}
+
+static ENDPOINTS: Mutex<Vec<Endpoint>> = Mutex::new(Vec::new());
+
+pub fn create_endpoint() -> usize {
+    let mut endpoints = ENDPOINTS.lock();
+    let id = endpoints.len();
+    endpoints.push(Endpoint {
+        queue: VecDeque::new(),
+    });
+    id
+}
+
+pub fn send(
+    endpoint: usize,
+    data: &[u8],
+    cap: Option<Capability>,
+    sender: usize,
+) -> Result<(), CapError> {
+    let mut endpoints = ENDPOINTS.lock();
+    let endpoint = endpoints.get_mut(endpoint).ok_or(CapError::BadHandle)?;
+    if endpoint.queue.len() >= QUEUE_CAPACITY {
+        return Err(CapError::Full);
+    }
+    let mut message = Message {
+        data: [0; 64],
+        len: data.len(),
+        cap,
+        sender,
+    };
+    message.data[..data.len()].copy_from_slice(data);
+    endpoint.queue.push_back(message);
+    Ok(())
+}
+
+pub fn recv(endpoint: usize) -> Result<Message, CapError> {
+    ENDPOINTS
+        .lock()
+        .get_mut(endpoint)
+        .ok_or(CapError::BadHandle)?
+        .queue
+        .pop_front()
+        .ok_or(CapError::Empty)
+}
+```

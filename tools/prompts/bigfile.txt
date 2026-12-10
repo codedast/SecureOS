@@ -1,0 +1,23 @@
+SecureOS shell (user/src/bin/shell.rs, no_std, no heap): add two test commands for the encrypted file system. Return ONLY these Rust items, each in its own fenced block preceded by 'FILE: user/src/bin/shell.rs REPLACE <name>':
+  (a) 'impl Shell additions': two methods `fn bigwrite(&self, rest: &[u8])` and `fn bigcheck(&self, rest: &[u8])` (I paste them inside `impl Shell`),
+  (b) 'free functions': `fn pattern(offset: u64) -> u8` and `fn parse_u32(s: &[u8]) -> Option<u32>`.
+No placeholders, no other changes. English output text.
+
+EXISTING CONTEXT you can use (do not redefine):
+  fn display(bytes: &[u8])                     // prints to the terminal
+  fn display_num(n: u64)                       // prints a decimal number
+  fn call(op: u8, path: &[u8], extra: &[u8], reply: &mut [u8; 600]) -> (bool, usize)
+      // sends [op, path_len, path, extra] to the file server and waits; returns (ok, payload_len); payload is reply[1..1+payload_len]; message limit 600 bytes total
+  fn show_error(reply: &[u8; 600], n: usize)   // prints "error: <reason>"
+  impl Shell { fn resolve(&self, arg: &[u8]) -> Option<Path>; fn stat(&self, path: &Path) -> Option<(u8 /*kind 1 file 2 dir*/, u64 /*size*/)> }
+  Path has fn as_bytes(&self) -> &[u8].
+FILE SERVER OPS:
+  'P' extra = flags u8 (bit0 create, bit1 truncate) | offset u64 LE | data (<= 480 bytes) -> reply [b'O', written u16 LE]
+  'Q' extra = offset u64 LE | len u16 LE (<= 512) -> reply [b'O', data bytes] (fewer at end of file)
+
+COMMANDS:
+  bigwrite <path> <MB>   — MB is 1..=32 (parse with parse_u32; otherwise print "usage: bigwrite <path> <MB 1-32>\n"). Writes MB*1024*1024 bytes in 480-byte chunks; byte at absolute offset o has value pattern(o). First chunk uses flags 0b11 (create+truncate), later chunks flags 0. On a failed call: show_error and print "bigwrite: failed at offset " + number + "\n" and return. Every 1 MiB boundary crossed print "." (no newline) for progress. At the end print "\nbigwrite: N bytes written\n".
+  bigcheck <path>        — stat the path (must be a file, else "error: not a file\n"); read the whole file in 512-byte 'Q' chunks; compare every byte with pattern(offset). On a failed call: show_error, print "bigcheck: read failed at offset X\n", return. A reply with 0 data bytes before the end: "bigcheck: short read at offset X\n". On the first mismatch print "bigcheck: MISMATCH at offset X\n" and return. Progress "." per MiB. Success: "\nbigcheck: N bytes verified OK\n".
+  pattern(o) = ((o ^ (o >> 8) ^ (o >> 16) ^ (o >> 24)).wrapping_mul(0x9e37_79b1) >> 24) as u8 computed in u64 with wrapping ops (cast to u8 of the high-ish bits; any deterministic formula that does not repeat with period 256 is fine, document it).
+  rest format: "<path> <MB>" split at the first space; path resolved with self.resolve.
+Bounds-check every slice; no unwrap/panic paths; no heap. Reuse one [u8; 600] reply buffer and one [u8; 489] extra buffer.

@@ -1,0 +1,850 @@
+Phase 4 of SecureOS: CAPABILITY-BASED SECURITY + IPC. Same toolchain/deps as phase 3 (x86_64 0.15, spin 0.9, bootloader_api 0.11, linked_list_allocator 0.10; nothing else). Current files are below; gdt, memory, heap, console, serial, pic, interrupts are approved and unchanged unless noted. Do not ask questions.
+
+PRINCIPLE: a process can do NOTHING except through a capability it holds. No ambient authority. Handles are small integers indexing a per-process capability table; a handle is meaningless in another process and cannot be forged.
+
+1. kernel/src/cap.rs (new)
+   - `bitflags`-style manual rights: `pub struct Rights(u8)` with WRITE=1, SEND=2, RECV=4, GRANT=8; methods contains(), is_subset_of().
+   - `pub enum Object { Console, Endpoint(usize) }` and `#[derive(Clone, Copy)] pub struct Capability { pub object: Object, pub rights: Rights }`.
+   - `pub struct CapTable { slots: [Option<Capability>; 16] }` with insert (first free slot -> Option<u32>), get(handle) -> Result<Capability, CapError>, remove(handle).
+   - `pub enum CapError { BadHandle /* -9 */, Denied /* -1 */, Full /* -24 */, Empty /* -11 */, Fault /* -14 */, TooBig /* -7 */ }` with fn code(self) -> u64 (negative as u64).
+   - `pub fn check(table, handle, kind: ObjectKind, needed: Rights) -> Result<Capability, CapError>`: BadHandle if slot empty/out of range; Denied if object kind mismatch or rights missing.
+2. kernel/src/ipc.rs (new): global endpoints `spin::Mutex<Vec<Endpoint>>`; Endpoint { queue: VecDeque<Message> capped at 8 }; Message { data: [u8; 64], len: usize, cap: Option<Capability>, sender: usize }. create_endpoint() -> usize. send returns Full when queue full (-24), recv returns Empty (-11) when empty (non-blocking; user loops with yield).
+3. Process gets `pub caps: CapTable`. scheduler::spawn(program, caps: &[Capability]) installs them in order (handle 0,1,2...). Add scheduler::with_current_mut.
+4. Syscalls (rax = number; args rdi, rsi, rdx, r10; results in rax, second result in rdx). Every failed check prints "[CAP] pid N: <syscall> denied: <reason>" and returns the error code.
+   0 write(cap, ptr, len): needs Console + WRITE. Keep ALL existing pointer validation (range + USER bit per page, len <= 256).
+   1 yield, 2 exit, 3 getpid: unchanged (no cap needed).
+   4 send(cap, ptr, len, grant): needs Endpoint + SEND; len <= 64, pointer validated. If grant != u64::MAX: the endpoint cap must also have GRANT, and `grant` must be a valid handle of the sender; a COPY of that capability travels with the message.
+   5 recv(cap, ptr, len): needs Endpoint + RECV; validate destination buffer (USER + WRITABLE pages: extend user_page_has_user into a check that can also require WRITABLE). Copies min(len, msg.len) bytes; returns byte count in rax; if a capability came with the message insert it into the receiver's table and return its handle in rdx, else rdx = u64::MAX. If receiver table is Full, drop the message's cap and return Full.
+   6 cap_drop(cap): remove; BadHandle if empty.
+   7 cap_derive(cap, rights): new cap to the same object with `rights`; MUST be a subset of the source rights (attenuation only) else Denied. Returns new handle.
+   Remove the old pointer-only write semantics.
+5. User programs (kernel/src/userprog.rs, same global_asm .pushsection technique, unique labels, position-independent, rip-relative strings, correct lengths via label arithmetic):
+   - LOGGER (pid 1). Caps: h0 = Console WRITE, h1 = Endpoint(E) RECV. Loop: recv(h1, buf on its stack, 64); if rax is negative -> yield and retry; else write(h0, "[logger] ") then write(h0, buf, rax). After receiving 4 messages: exit. If a message carried a capability (rdx != -1), write "[logger] received a capability" and then try write via that handle with text "[logger] using delegated cap" (it will be a console cap, see client).
+   - CLIENT (pid 2). Caps: h0 = Endpoint(E) SEND|GRANT, h1 = Console WRITE. Steps: (a) send "msg 1 from client"; (b) send "msg 2 from client"; (c) cap_derive(h1, SEND|WRITE) -> must FAIL (escalation); (d) cap_derive(h0, SEND) -> ok, new handle hN; send via hN "msg 3 via derived cap"; (e) cap_derive(h0, RECV) -> must FAIL; (f) send "msg 4 + console cap" with grant = h1 (delegation); then exit. It never writes to the console itself.
+   - INTRUDER (pid 3). Caps: NONE. Attempts in order: write(0, msg), write(15, msg), write(999, msg), send(0, msg), recv(0, buf), cap_derive(0, WRITE), cap_drop(3); then write(0, "ESCAPED - SECURITY BUG"); exit. Every attempt must be denied by the kernel (BadHandle).
+   - SPY (pid 4). Caps: h0 = Endpoint(E) SEND only. Attempts recv(h0, buf) -> Denied (cannot read others' messages); write(h0, msg) -> Denied (wrong object type); then exit.
+   Use a busy-wait between client sends (~5M iterations) so the logger interleaves; logger yields when queue empty.
+6. main: create endpoint E, spawn the 4 processes with the caps above, print "[ OK ] capability system online: 4 processes, 1 endpoint". Remove phase 3 A/B/evil programs.
+
+RULES: every unsafe has SAFETY comment; no unwrap/expect/assert/panic in trap/syscall paths; never hold SCHEDULER and ENDPOINTS locks while printing (copy what you need first, drop locks, then print) — lock order if both are needed: SCHEDULER then ENDPOINTS. Return complete files: kernel/src/main.rs, cap.rs, ipc.rs, process.rs, scheduler.rs, syscall.rs, userprog.rs.
+
+Current files:
+FILE: kernel/src/main.rs
+```rust
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+extern crate alloc;
+
+mod console;
+mod gdt;
+mod heap;
+mod interrupts;
+mod memory;
+mod pic;
+mod process;
+mod scheduler;
+mod serial;
+mod syscall;
+mod trap;
+mod userprog;
+
+use bootloader_api::{
+    config::{BootloaderConfig, Mapping},
+    entry_point, BootInfo,
+};
+use core::{arch::asm, panic::PanicInfo};
+use x86_64::{
+    instructions::interrupts as cpu_interrupts,
+    registers::model_specific::{Efer, EferFlags},
+    VirtAddr,
+};
+
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
+
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    cpu_interrupts::disable();
+
+    serial::init();
+    serial_println!("SecureOS: serial initialized");
+
+    console::init(boot_info.framebuffer.take());
+    println!("[ OK ] Console initialized");
+
+    gdt::init();
+    println!("[ OK ] GDT + TSS loaded");
+
+    interrupts::init();
+    println!("[ OK ] IDT loaded");
+
+    let Some(physical_memory_offset) = boot_info.physical_memory_offset.into_option() else {
+        println!("[FAIL] Physical memory mapping missing");
+        halt_forever();
+    };
+    let boot_info: &'static BootInfo = boot_info;
+    memory::init(physical_memory_offset, &boot_info.memory_regions);
+    println!("[ OK ] Memory manager initialized");
+
+    pic::init();
+    println!("[ OK ] PIC + PIT initialized");
+
+    // SAFETY: The target CPU supports NX. Preserve the other EFER bits and
+    // enable NX before installing mappings that use the page-table NX bit.
+    unsafe {
+        Efer::update(|flags| flags.insert(EferFlags::NO_EXECUTE_ENABLE));
+    }
+
+    if !heap::init() {
+        println!("[FAIL] Kernel heap initialization failed");
+        halt_forever();
+    }
+    println!("[ OK ] Kernel heap initialized");
+
+    if !process::kernel_user_region_available() {
+        println!("[FAIL] Kernel P4 entry 128 is in use");
+        halt_forever();
+    }
+
+    scheduler::init();
+    if !scheduler::spawn(userprog::Program::A)
+        || !scheduler::spawn(userprog::Program::B)
+        || !scheduler::spawn(userprog::Program::Evil)
+    {
+        println!("[FAIL] Unable to create user processes");
+        halt_forever();
+    }
+    println!("[ OK ] 3 user processes started");
+
+    cpu_interrupts::int3();
+    println!("[ OK ] Breakpoint handled; execution continued");
+
+    for index in 0..3 {
+        match memory::allocate_frame() {
+            Some(frame) => println!(
+                "[ OK ] Frame {}: {:#x}",
+                index + 1,
+                frame.start_address().as_u64()
+            ),
+            None => println!("[FAIL] No usable physical frame available"),
+        }
+    }
+
+    let address = VirtAddr::new(kernel_main as *const () as usize as u64);
+    let physical = memory::MAPPER
+        .lock()
+        .as_ref()
+        .and_then(|mapper| memory::translate_addr(address, mapper));
+    match physical {
+        Some(physical) => println!(
+            "[ OK ] Virtual {:#x} -> physical {:#x}",
+            address.as_u64(),
+            physical.as_u64()
+        ),
+        None => println!("[FAIL] Virtual address is unmapped"),
+    }
+
+    println!("Type on the keyboard:");
+    cpu_interrupts::enable();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+fn halt_forever() -> ! {
+    cpu_interrupts::disable();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    cpu_interrupts::disable();
+    serial_println!("SecureOS panic: {}", info);
+    println!("SecureOS panic");
+    halt_forever();
+}
+```
+FILE: kernel/src/process.rs
+```rust
+use alloc::{boxed::Box, vec};
+use x86_64::{
+    structures::paging::{
+        mapper::TranslateResult, FrameAllocator, Mapper, OffsetPageTable, Page, PageTable,
+        PageTableFlags, PhysFrame, Size4KiB, Translate,
+    },
+    VirtAddr,
+};
+
+use crate::trap::TrapFrame;
+
+pub const USER_BASE: u64 = 0x4000_0000_0000;
+pub const USER_END: u64 = 0x4000_0010_0000;
+const USER_P4_INDEX: usize = 128;
+const PAGE_SIZE: usize = 4096;
+const USER_STACK_PAGES: usize = 4;
+const KERNEL_STACK_SIZE: usize = 16 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Ready,
+    Running,
+    Dead,
+}
+
+pub struct Process {
+    pub pid: usize,
+    pub state: State,
+    pub cr3: PhysFrame<Size4KiB>,
+    kernel_stack: Box<[u8]>,
+    pub rsp: u64,
+}
+
+impl Process {
+    pub fn new(pid: usize, code: &[u8]) -> Option<Self> {
+        if code.is_empty() || code.len() > PAGE_SIZE {
+            return None;
+        }
+
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let kernel_mapper = crate::memory::MAPPER.lock();
+            let kernel_p4 = kernel_mapper.as_ref()?.level_4_table();
+            if !kernel_p4[USER_P4_INDEX].is_unused() {
+                return None;
+            }
+
+            let mut frames = crate::memory::FRAMES.lock();
+            let frames = frames.as_mut()?;
+            let p4_frame = frames.allocate_frame()?;
+            let p4_ptr = (offset + p4_frame.start_address().as_u64()).as_mut_ptr::<PageTable>();
+
+            // SAFETY: This unused, aligned frame is covered by the physical map.
+            // The kernel mapper lock protects the source table, and the new P4
+            // is private and inactive. Only its reserved user slot is modified
+            // by the mappings below.
+            let mut mapper = unsafe {
+                p4_ptr.write(PageTable::new());
+                let p4 = &mut *p4_ptr;
+                for index in 0..512 {
+                    p4[index] = kernel_p4[index].clone();
+                }
+                OffsetPageTable::new(p4, offset)
+            };
+
+            let code_frame = frames.allocate_frame()?;
+            let code_ptr = (offset + code_frame.start_address().as_u64()).as_mut_ptr::<u8>();
+            // SAFETY: The frame is unused and direct-mapped; `code` fits in one
+            // page and does not overlap the destination.
+            unsafe {
+                core::ptr::write_bytes(code_ptr, 0, PAGE_SIZE);
+                core::ptr::copy_nonoverlapping(code.as_ptr(), code_ptr, code.len());
+            }
+
+            let user_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            let code_page = Page::<Size4KiB>::containing_address(VirtAddr::new(USER_BASE));
+            // SAFETY: This page is in the private user subtree and the code
+            // frame is owned exclusively by this process.
+            unsafe { mapper.map_to(code_page, code_frame, user_flags, frames).ok()? }.ignore();
+
+            let stack_base = USER_END - (USER_STACK_PAGES * PAGE_SIZE) as u64;
+            let stack_flags = user_flags | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+            for index in 0..USER_STACK_PAGES {
+                let frame = frames.allocate_frame()?;
+                let stack_ptr = (offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
+                let address = VirtAddr::new(stack_base + (index * PAGE_SIZE) as u64);
+                let page = Page::<Size4KiB>::containing_address(address);
+                // SAFETY: The unused frame is direct-mapped, and the target
+                // page is an unused page in this process's private user subtree.
+                unsafe {
+                    core::ptr::write_bytes(stack_ptr, 0, PAGE_SIZE);
+                    mapper.map_to(page, frame, stack_flags, frames).ok()?
+                }
+                .ignore();
+            }
+            // No TLB flush is needed while building a P4 that has never been active.
+
+            let mut kernel_stack = vec![0u8; KERNEL_STACK_SIZE].into_boxed_slice();
+            let top = (kernel_stack.as_mut_ptr() as usize + kernel_stack.len()) & !15;
+            let frame_ptr = (top - core::mem::size_of::<TrapFrame>()) as *mut TrapFrame;
+            // SAFETY: The aligned frame fits entirely within the owned stack
+            // allocation, which stays live for the lifetime of the process.
+            unsafe {
+                frame_ptr.write(TrapFrame {
+                    r15: 0,
+                    r14: 0,
+                    r13: 0,
+                    r12: 0,
+                    r11: 0,
+                    r10: 0,
+                    r9: 0,
+                    r8: 0,
+                    rbp: 0,
+                    rdi: 0,
+                    rsi: 0,
+                    rdx: 0,
+                    rcx: 0,
+                    rbx: 0,
+                    rax: 0,
+                    vector: 0,
+                    error: 0,
+                    rip: USER_BASE,
+                    cs: crate::gdt::user_code_selector().0 as u64,
+                    rflags: 0x202,
+                    rsp: USER_END,
+                    ss: crate::gdt::user_data_selector().0 as u64,
+                });
+            }
+
+            Some(Self {
+                pid,
+                state: State::Ready,
+                cr3: p4_frame,
+                kernel_stack,
+                rsp: frame_ptr as u64,
+            })
+        })
+    }
+
+    pub fn kernel_stack_top(&self) -> VirtAddr {
+        VirtAddr::new((self.kernel_stack.as_ptr() as u64 + self.kernel_stack.len() as u64) & !15)
+    }
+
+    pub fn user_page_has_user(&self, address: u64) -> bool {
+        if !(USER_BASE..USER_END).contains(&address) {
+            return false;
+        }
+
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let offset = crate::memory::phys_offset();
+            let p4_ptr = (offset + self.cr3.start_address().as_u64()).as_mut_ptr::<PageTable>();
+            // SAFETY: The process owns this direct-mapped P4. On this single
+            // CPU, disabling interrupts excludes any other software mapper.
+            // This mapper is used only for translation.
+            let mapper = unsafe { OffsetPageTable::new(&mut *p4_ptr, offset) };
+
+            // Translation reports leaf flags. In the checked range, all
+            // mappings were created in the private P4 slot by map_to, which
+            // propagates USER_ACCESSIBLE to their parent entries.
+            matches!(
+                mapper.translate(VirtAddr::new(address)),
+                TranslateResult::Mapped { flags, .. }
+                    if flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            )
+        })
+    }
+}
+
+pub fn kernel_user_region_available() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        crate::memory::MAPPER
+            .lock()
+            .as_ref()
+            .is_some_and(|mapper| mapper.level_4_table()[USER_P4_INDEX].is_unused())
+    })
+}
+```
+FILE: kernel/src/scheduler.rs
+```rust
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Mutex;
+use x86_64::{
+    instructions::interrupts,
+    registers::control::{Cr3, Cr3Flags},
+    structures::paging::{PhysFrame, Size4KiB},
+};
+
+use crate::{
+    process::{Process, State},
+    trap::TrapFrame,
+    userprog::{self, Program},
+};
+
+struct Scheduler {
+    table: Vec<Process>,
+    current: usize,
+}
+
+static SCHEDULER: Mutex<Option<Scheduler>> = Mutex::new(None);
+static IDLE_RSP: AtomicU64 = AtomicU64::new(0);
+static KERNEL_CR3: Mutex<Option<(PhysFrame<Size4KiB>, Cr3Flags)>> = Mutex::new(None);
+
+pub fn init() {
+    interrupts::without_interrupts(|| {
+        let mut scheduler = SCHEDULER.lock();
+        assert!(scheduler.is_none(), "scheduler already initialized");
+        *KERNEL_CR3.lock() = Some(Cr3::read());
+        IDLE_RSP.store(0, Ordering::Relaxed);
+        *scheduler = Some(Scheduler {
+            table: Vec::new(),
+            current: 0,
+        });
+    });
+}
+
+pub fn spawn(program: Program) -> bool {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
+            return false;
+        };
+        let pid = scheduler.table.len() + 1;
+        let Some(process) = Process::new(pid, userprog::code(program)) else {
+            return false;
+        };
+        scheduler.table.push(process);
+        true
+    })
+}
+
+/// Call `f` with the current live process while scheduling is excluded.
+/// The callback must not reenter the scheduler.
+pub fn with_current<R>(f: impl FnOnce(&Process) -> R) -> Option<R> {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let scheduler = guard.as_ref()?;
+        let process = scheduler.table.get(scheduler.current.checked_sub(1)?)?;
+        if process.state != State::Running {
+            return None;
+        }
+        Some(f(process))
+    })
+}
+
+pub fn current_pid() -> usize {
+    with_current(|process| process.pid).unwrap_or(0)
+}
+
+pub fn kill_current() {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        if let Some(scheduler) = guard.as_mut() {
+            if scheduler.current != 0 {
+                scheduler.table[scheduler.current - 1].state = State::Dead;
+            }
+        }
+    });
+}
+
+/// Called from the trap handler with interrupts disabled. They must remain
+/// disabled until the assembly epilogue installs the returned stack pointer.
+pub fn schedule(frame: &mut TrapFrame) -> *mut TrapFrame {
+    assert!(!interrupts::are_enabled());
+
+    let mut guard = SCHEDULER.lock();
+    let Some(scheduler) = guard.as_mut() else {
+        return frame;
+    };
+    let current = scheduler.current;
+    let rsp = frame as *mut TrapFrame as u64;
+    if current == 0 {
+        IDLE_RSP.store(rsp, Ordering::Relaxed);
+    } else {
+        let process = &mut scheduler.table[current - 1];
+        if process.state == State::Running {
+            process.rsp = rsp;
+            process.state = State::Ready;
+        }
+    }
+
+    let count = scheduler.table.len();
+    let next = (0..count)
+        .map(|step| (current + step) % count)
+        .find(|&index| scheduler.table[index].state == State::Ready);
+    let (kernel_frame, kernel_flags) = (*KERNEL_CR3.lock()).expect("missing kernel CR3");
+
+    let (next_rsp, next_cr3, next_stack) = if let Some(index) = next {
+        let process = &mut scheduler.table[index];
+        process.state = State::Running;
+        scheduler.current = process.pid;
+        (process.rsp, process.cr3, Some(process.kernel_stack_top()))
+    } else {
+        let idle_rsp = IDLE_RSP.load(Ordering::Relaxed);
+        assert_ne!(idle_rsp, 0, "missing idle trap frame");
+        scheduler.current = 0;
+        (idle_rsp, kernel_frame, None)
+    };
+    drop(guard);
+
+    if Cr3::read() != (next_cr3, kernel_flags) {
+        // SAFETY: Both roots share the kernel mappings, including this code
+        // and both stacks. The selected root remains live and interrupts are off.
+        unsafe { Cr3::write(next_cr3, kernel_flags) };
+    }
+    if let Some(stack_top) = next_stack {
+        crate::gdt::set_kernel_stack(stack_top);
+    }
+    next_rsp as *mut TrapFrame
+}
+```
+FILE: kernel/src/syscall.rs
+```rust
+use crate::{
+    process::{USER_BASE, USER_END},
+    scheduler,
+    trap::TrapFrame,
+};
+
+const MAX_WRITE: usize = 256;
+const EFAULT: u64 = (-14i64) as u64;
+const ENOSYS: u64 = (-38i64) as u64;
+
+pub fn handle(frame: &mut TrapFrame) -> bool {
+    let pid = scheduler::current_pid();
+    match frame.rax {
+        0 => {
+            let ptr = frame.rdi;
+            let len = frame.rsi as usize;
+            let valid_range = len <= MAX_WRITE
+                && (USER_BASE..USER_END).contains(&ptr)
+                && ptr.checked_add(len as u64).is_some_and(|end| end <= USER_END);
+            if !valid_range || !validate_pages(ptr, len) {
+                frame.rax = EFAULT;
+                crate::println!("[SEC] pid {}: write rejected, bad pointer {:#x}", pid, ptr);
+                return false;
+            }
+
+            let mut buffer = [0u8; MAX_WRITE];
+            if len != 0 {
+                // SAFETY: The entire nonempty range was checked against the
+                // current process's user mappings. The interrupt gate keeps
+                // scheduling excluded through the copy. The bounded destination
+                // is on the supervisor stack and does not overlap the source.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        ptr as *const u8,
+                        buffer.as_mut_ptr(),
+                        len,
+                    );
+                }
+            }
+            let text = core::str::from_utf8(&buffer[..len]).unwrap_or("<invalid utf8>");
+            crate::println!("[pid {}] {}", pid, text);
+            frame.rax = len as u64;
+            false
+        }
+        1 => {
+            frame.rax = 0;
+            true
+        }
+        2 => {
+            scheduler::kill_current();
+            true
+        }
+        3 => {
+            frame.rax = pid as u64;
+            false
+        }
+        _ => {
+            frame.rax = ENOSYS;
+            false
+        }
+    }
+}
+
+fn validate_pages(ptr: u64, len: usize) -> bool {
+    let Some(end) = ptr.checked_add(len as u64) else {
+        return false;
+    };
+    scheduler::with_current(|process| {
+        if len == 0 {
+            return true;
+        }
+        let mut page = ptr & !0xfff;
+        while page < end {
+            if !process.user_page_has_user(page) {
+                return false;
+            }
+            page += 4096;
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+```
+FILE: kernel/src/trap.rs
+```rust
+use core::arch::global_asm;
+
+#[repr(C)]
+pub struct TrapFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+// The IDT uses interrupt gates. Preserve the frame address before aligning
+// the call stack, and clear DF before entering Rust. IRETQ restores saved flags.
+global_asm!(
+    r#"
+    .pushsection .text.trap,"ax"
+    .global gp_entry
+gp_entry:
+    push 13
+    jmp .Ltrap_common
+    .global pf_entry
+pf_entry:
+    push 14
+    jmp .Ltrap_common
+    .global timer_entry
+timer_entry:
+    push 0
+    push 32
+    jmp .Ltrap_common
+    .global syscall_entry
+syscall_entry:
+    push 0
+    push 128
+.Ltrap_common:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    and rsp, -16
+    cld
+    call trap_dispatch
+    mov rsp, rax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+    .popsection
+"#
+);
+
+extern "C" {
+    pub fn gp_entry();
+    pub fn pf_entry();
+    pub fn timer_entry();
+    pub fn syscall_entry();
+}
+
+/// # Safety
+/// `frame` must point to a complete, uniquely accessible trap frame on the
+/// active kernel stack. Interrupts must be disabled on entry.
+#[no_mangle]
+pub unsafe extern "C" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
+    // SAFETY: The assembly caller constructs the frame and grants exclusive
+    // access while dispatch runs.
+    let frame = unsafe { &mut *frame };
+    match frame.vector {
+        32 => {
+            crate::pic::eoi(0);
+            crate::interrupts::tick();
+            crate::scheduler::schedule(frame)
+        }
+        128 => {
+            if frame.cs & 3 == 3 && crate::syscall::handle(frame) {
+                crate::scheduler::schedule(frame)
+            } else {
+                frame
+            }
+        }
+        13 | 14 => {
+            if frame.cs & 3 == 3 {
+                let pid = crate::scheduler::current_pid();
+                if frame.vector == 14 {
+                    let address = x86_64::registers::control::Cr2::read_raw();
+                    crate::println!(
+                        "[SEC] pid {} killed: page fault at CR2 {:#x}, rip={:#x}",
+                        pid,
+                        address,
+                        frame.rip
+                    );
+                } else {
+                    crate::println!(
+                        "[SEC] pid {} killed: general protection fault, rip={:#x}",
+                        pid,
+                        frame.rip
+                    );
+                }
+                crate::scheduler::kill_current();
+                crate::scheduler::schedule(frame)
+            } else {
+                crate::println!(
+                    "FATAL: kernel exception vector={} error={:#x} rip={:#x}",
+                    frame.vector, frame.error, frame.rip
+                );
+                x86_64::instructions::interrupts::disable();
+                loop {
+                    x86_64::instructions::hlt();
+                }
+            }
+        }
+        _ => frame,
+    }
+}
+```
+FILE: kernel/src/userprog.rs
+```rust
+use core::arch::global_asm;
+
+#[derive(Clone, Copy)]
+pub enum Program {
+    A,
+    B,
+    Evil,
+}
+
+global_asm!(
+    r#"
+    .pushsection .text.user,"ax"
+
+    .global user_a_start
+user_a_start:
+    lea r12, [rip + .Luser_a_msg]
+    mov r13, 5
+.Luser_a_write:
+    xor eax, eax
+    mov rdi, r12
+    mov esi, 12
+    int 0x80
+    mov ecx, 20000000
+.Luser_a_delay:
+    loop .Luser_a_delay
+    dec r13
+    jnz .Luser_a_write
+    mov eax, 2
+    int 0x80
+.Luser_a_msg:
+    .ascii "hello from A"
+    .global user_a_end
+user_a_end:
+
+    .global user_b_start
+user_b_start:
+    lea r12, [rip + .Luser_b_msg]
+    mov r13, 5
+.Luser_b_write:
+    xor eax, eax
+    mov rdi, r12
+    mov esi, 12
+    int 0x80
+    mov ecx, 20000000
+.Luser_b_delay:
+    loop .Luser_b_delay
+    dec r13
+    jnz .Luser_b_write
+    mov eax, 2
+    int 0x80
+.Luser_b_msg:
+    .ascii "hello from B"
+    .global user_b_end
+user_b_end:
+
+    .global user_evil_start
+user_evil_start:
+    # 1. Reject a write from a pointer outside the user range.
+    xor eax, eax
+    mov rdi, 0xffff800000000000
+    mov esi, 8
+    int 0x80
+
+    # 2. Reject a write that crosses the end of the user range.
+    xor eax, eax
+    mov rdi, 0x4000000ffff0
+    mov esi, 200
+    int 0x80
+
+    # 3. A direct read from the canonical kernel address must fault.
+    mov rdi, 0x0000008000000000
+    mov rax, [rdi]
+
+    # 4. This marker must never print.
+    xor eax, eax
+    lea rdi, [rip + .Luser_evil_marker]
+    mov esi, 22
+    int 0x80
+    mov eax, 2
+    int 0x80
+.Luser_evil_marker:
+    .ascii "ESCAPED - SECURITY BUG"
+    .global user_evil_end
+user_evil_end:
+
+    .popsection
+"#
+);
+
+extern "C" {
+    static user_a_start: u8;
+    static user_a_end: u8;
+    static user_b_start: u8;
+    static user_b_end: u8;
+    static user_evil_start: u8;
+    static user_evil_end: u8;
+}
+
+pub fn code(program: Program) -> &'static [u8] {
+    let (start, end) = match program {
+        Program::A => (
+            core::ptr::addr_of!(user_a_start),
+            core::ptr::addr_of!(user_a_end),
+        ),
+        Program::B => (
+            core::ptr::addr_of!(user_b_start),
+            core::ptr::addr_of!(user_b_end),
+        ),
+        Program::Evil => (
+            core::ptr::addr_of!(user_evil_start),
+            core::ptr::addr_of!(user_evil_end),
+        ),
+    };
+    let length = end as usize - start as usize;
+    // SAFETY: Each symbol pair bounds one contiguous, immutable program in the
+    // linked section, which stays mapped for the kernel's lifetime.
+    unsafe { core::slice::from_raw_parts(start, length) }
+}
+```

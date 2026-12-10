@@ -1,0 +1,34 @@
+Write ONE new Rust module for the SecureOS network driver: user/src/bin/net/tcp.rs. Return the COMPLETE file. It is a child module of net.rs (`mod tcp;`), #![no_std] context, NO heap, single-threaded. Use `static mut` state only inside one private `struct Tcp` held in a single `static mut TCP: Tcp` accessed through ONE private fn `fn tcp() -> &'static mut Tcp` with a // SAFETY: comment (the driver is single-threaded and never re-enters this module). Do not ask questions.
+
+GOAL: a small, robust TCP CLIENT (active open only, no listening) for apps, reached over IPC. It will carry plain HTTP to a local AI model server, so correctness matters more than speed.
+
+PARENT API (use super::{...}):
+  pub fn send_ipv4(dst: [u8; 4], proto: u8, payload: &[u8]) -> bool   // builds the IPv4 header itself; payload = full TCP segment (header + data); max payload 1480 bytes
+  pub const fn local_ip() -> [u8; 4]
+  pub fn reply_to(badge: u64, bytes: &[u8]) -> bool                   // IPC reply to the app with this kernel badge (max 600 bytes)
+  pub fn log(text: &str)                                              // System Log line (end lines with \n)
+  fn sum(data: &[u8]) -> u16   // Internet checksum (ones-complement of the ones-complement sum, big-endian 16-bit words, odd byte padded). For the TCP checksum build a buffer: pseudo-header (src ip 4, dst ip 4, 0, 6, tcp_len u16 BE) followed by the segment with checksum field 0, then checksum = sum(buffer). For verification of a received segment, sum(pseudo + segment as received) must be 0.
+
+FUNCTIONS THE PARENT CALLS (exactly these pub signatures):
+  pub fn input(src_ip: [u8; 4], segment: &[u8])   // a received IPv4 payload with protocol 6, addressed to us
+  pub fn request(badge: u64, msg: &[u8])          // an IPC request from app `badge`
+  pub fn poll()                                   // called about every few hundred microseconds; use it as the clock: keep a u64 tick counter incremented on each call
+
+SECURITY POLICY (firewall, enforce in request 'C'): an app may only connect to destinations on its allow-list. Table: badge 1 (Terminal) -> 10.0.2.2 any port; badge 2 (reserved for the AI assistant) -> 10.0.2.2 ports 11434 and 8080. Any other badge or destination: reply [b'E'] + "blocked by firewall", and log "[net] firewall blocked connection from app B to A.B.C.D:P\n" (B = badge). Each connection belongs to the badge that opened it: requests for a connection id owned by another badge are answered "no such connection" (never reveal or touch other apps' connections). Max 4 connections total, max 2 per badge.
+Incoming segments that match no connection: drop silently (do NOT send RST, no open ports exist). Verify the TCP checksum and header length; drop bad segments.
+
+IPC PROTOCOL (requests <= 512 bytes, replies <= 600 bytes; every request gets exactly one reply, but the reply to 'C' and 'S' is sent later when the operation completes):
+  'C' ip[4] port u16 BE  -> later [b'O', id u8] when ESTABLISHED, or [b'E', "connection refused" | "timed out" | "blocked by firewall" | "too many connections" | "bad request"]
+  'S' id data(1..=480)   -> later [b'O', n u16 LE] when ALL of that data is ACKed by the peer, or [b'E', "connection closed" | "timed out" | "busy" (an 'S' is already pending on this id) | "no such connection"]
+  'R' id                 -> immediately [b'O', up to 590 bytes of received data] if any is buffered; if none and the peer has closed (FIN received) -> [b'F']; if none yet -> remember ONE pending read for that connection and reply when data or FIN arrives (a second 'R' while one is pending: [b'E', "busy"]); on reset/timeout -> [b'E', "connection closed"]
+  'X' id                 -> send FIN (if established) and free the connection after the close handshake or 2 seconds; reply [b'O'] immediately. Any pending 'R'/'S' on it is answered [b'E', "connection closed"].
+TCP DETAILS:
+  - Local ports: start at 49152 + (tick % 1000), increment per connection, wrap within 49152..=65000. ISN: mix the tick counter and port (e.g. (tick as u32).wrapping_mul(2654435761) ^ port<<16) — note in a comment that this is not cryptographically random.
+  - Send SYN with MSS option 1460 (options: kind 2 len 4 value). Accept SYN-ACK only if ack == isn+1. Then send ACK; state ESTABLISHED; reply to the 'C'.
+  - Data: one outstanding segment per connection (stop-and-wait): send 'S' data in one segment with PSH|ACK; keep a copy for retransmission. When an ACK covers it, reply [b'O', len]. Retransmit SYN / data / FIN after RTO ticks, RTO starts at 2000 ticks and doubles (max 32000), give up after 6 retries -> "timed out" (and send RST to the peer for cleanliness).
+  - Receive: in-order only. Ring buffer of 8192 bytes per connection; advertise window = free space (min 8192, max 65535 - no scaling). Accept data only if seq == rcv_nxt (trim leading already-received bytes of a retransmitted segment; drop data beyond the free space). Always ACK every received data/FIN segment (even duplicates/out-of-order, with the current rcv_nxt). FIN in order: rcv_nxt += 1, mark peer_closed.
+  - RST from peer (with acceptable seq within window): connection dead; answer pending C/S/R with the right error; free it.
+  - After both sides closed, or on 'X', free the slot. If the app never sends 'X' the slot is freed 2 seconds (say 20000 ticks) after both FINs.
+  - Delivering data: when a 'R' is pending and data arrives, reply immediately with up to 590 bytes.
+  - Log one line per connection open/close: "[net] tcp: app B connected to A.B.C.D:P\n", "[net] tcp: connection to A.B.C.D:P closed\n". Format numbers with a tiny fixed-buffer writer (no alloc; you may use core::fmt::Write on a local struct with a [u8; 128] buffer).
+  All header parsing bounds-checked; no unwrap/expect/panic; wrapping arithmetic for sequence numbers with comparison via (a.wrapping_sub(b) as i32) > 0 style helpers.

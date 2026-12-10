@@ -1,0 +1,24 @@
+Write ONE new Rust module file for the SecureOS compositor: user/src/bin/compositor/confirm.rs. Return the COMPLETE file. Child module of compositor.rs (`mod confirm;`), no_std, NO heap, English only. Do not ask questions.
+
+PURPOSE: a GNOME-like modal permission dialog that the COMPOSITOR draws when the AI assistant asks to do something sensitive. Only a real mouse click (or Escape key) from the user decides; the assistant app cannot draw, see or click it. While it is open the parent sends it all clicks and keys and nothing else reacts.
+
+ITEMS FROM THE PARENT (use super::{...}):
+  struct Rect { x: i32, y: i32, w: i32, h: i32 } (Copy, Default, PartialEq) with Rect::new(x,y,w,h), .right(), .bottom(), .empty(), .contains(x,y), .intersect(b), .union(b)
+  struct Canvas<'a> with c.fill(r: Rect, color: u32), c.round(r: Rect, radius: i32, color: u32), c.ink(x, y, fg: u32, alpha: u8), field c.clip: Rect
+  struct Font { w: i32, h: i32, .. } (Copy) with font.text(c, x, y, s: &[u8], fg: u32, bold: bool), font.center(c, r: Rect, s: &[u8], fg: u32, bold: bool)
+  enum Key { None, Toggle, Snap(u8), Escape, Ascii(u8), Special(u8), Ctrl(u8) } (Copy)
+  const LIGHT: u32 = 0xf1f1f4; const MUTED: u32 = 0xbfc0cc. Colors 0x00RRGGBB.
+
+API (exactly):
+  pub struct Confirm { ... }  — holds one pending request: tool: u8, arg: u8, and a message [u8; 120] + len, plus `hover: u8` (0 none, 1 deny, 2 allow) is NOT needed — keep it simple.
+  pub fn new(tool: u8, arg: u8, message: &[u8]) -> Self   — copies at most 120 bytes, replacing non-printable with '?'.
+  pub fn tool(&self) -> u8;  pub fn arg(&self) -> u8
+  pub fn rect(screen: Rect, font: Font) -> Rect   — the dialog rectangle (associated fn, no self): w = min(520, screen.w - 40), h = 7 * font.h + 70, centered on screen.
+  pub fn click(&self, x: i32, y: i32, screen: Rect, font: Font) -> Option<bool>   — Some(true) if the "Allow" button contains (x,y), Some(false) for "Deny", None otherwise (clicks outside the buttons do nothing).
+  pub fn key(&self, key: Key) -> Option<bool>   — Key::Escape -> Some(false); everything else None (Enter must NOT allow, so a stray Enter typed into a chat cannot approve).
+  pub fn draw(&self, c: &mut Canvas<'_>, screen: Rect, font: Font)
+
+DRAW: dim the whole screen region inside c.clip by blending black at alpha 140 (loop over c.clip rows/cols with c.ink(x, y, 0x000000, 140) is too slow — instead fill c.clip.intersect(screen) with c.fill using 0x101014? No: use this cheap approach: draw 1-px horizontal lines every other row... Keep it simple and correct: do NOT dim; draw a 3 px border-shadow (c.round offset 4,4 radius 14 color 0x08080c) and the dialog.)
+  Dialog: c.round(rect, 14, 0x303036); header area: a 40 px circle (accent 0xe5a50a) with "?" centered at left (x+20, y+20); title "AI Assistant needs your permission" (bold, LIGHT) at x+76, y+22; the message wrapped into up to 3 lines of max_chars = (rect.w - 96) / font.w each (break at spaces when possible, hard break otherwise), LIGHT, starting at y + 22 + font.h + 12, line spacing font.h + 4; a muted line "Only you can approve this. The assistant cannot click here." below the message.
+  Buttons at the bottom: height font.h + 16, 16 px from the bottom and sides, gap 12, each (rect.w - 44) / 2 wide: left "Deny" (0x45454d), right "Allow" (0x2b7a3d), labels centered LIGHT bold. Use one private fn buttons(screen, font) -> (Rect, Rect) for both click and draw.
+No unwrap, no unsafe, no panics; all slicing via .get/min.

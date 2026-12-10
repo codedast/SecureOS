@@ -1,0 +1,264 @@
+Phase 9b of SecureOS: the COMPOSITOR + a GNOME-like desktop shell (first version), user/src/bin/compositor.rs. All UI text is ENGLISH. Do not ask questions; return complete files. No heap allocator: use statics and the memory granted by mem_map.
+
+Caps: h0 Framebuffer MAP, h1 COMPOSITOR RECV (messages carry a kernel-set badge), h2 SHELL_IN SEND, h3 IoPort{0x70,2} IN|OUT (CMOS RTC), h4 Memory{9000 pages}.
+Userland API (user crate, see lib.rs below): fb_info, fb_map, recv (returns len, cap, badge), send, mem_map(cap, vaddr, pages), port_in/port_out, yield_now, cap_info.
+FONT: add dependency to user/Cargo.toml: noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "bold", "size_16", "size_20", "unicode-basic-latin", "unicode-specials"] }. Use get_raster(char, FontWeight, RasterHeight) -> intensity bytes; alpha-blend glyphs onto the back buffer. Return user/Cargo.toml.
+
+RESOLUTION INDEPENDENCE (critical): never hardcode screen size. Read width/height/stride/bpp/format from fb_info at start. Map the framebuffer at 0x4000_1000_0000. Allocate a back buffer of width*height*4 bytes (rounded up to pages) with mem_map at 0x4000_0800_0000. Render everything into the back buffer as 0x00RRGGBB, then blit to the framebuffer converting to the real format (Rgb/Bgr/U8, bytes_per_pixel 3 or 4, honoring stride). All layout values derive from width/height (e.g. top bar height = 32 px if height < 900 else 36; window default sizes are fractions of the screen and clamped). Pick RasterHeight::Size16 when height < 900 else Size20. Must look right at 800x600, 1280x800 and 1920x1080.
+
+LOOK (GNOME-like, original design, no GNOME assets/branding): dark top bar (#1e1e1e) across the top with: left "Activities" label (highlight on hover), center clock "Mon Dec 7  14:05" from the CMOS RTC (BCD handling, read status reg B; wait for update-in-progress clear with a bounded loop; refresh once per ~second of polls), right side: a small security indicator text "net disk" whose items light up for ~2 s when a log message from that subsystem arrives (match "[net]" / "[disk]" / "[fs]" prefixes), then a power-symbol-like glyph. Wallpaper: vertical gradient deep blue (#1a237e) to purple (#4a148c). Windows: rounded-looking flat style, 1 px border, title bar #303030 with centered title, a close "x" button on the right, body #242424 with light text, focused window title bar slightly lighter and drawn on top. A drop shadow (simple darkened offset rectangle) under each window.
+
+WINDOWS (fixed set for v1, each a text view with its own scrollback ring of lines, word-wrap to the window width, newline/backspace/form-feed handling):
+ 1. "Terminal": shows messages with badge 10 (shell output). Focus + typing: keyboard input is forwarded to the shell ONLY while Terminal is focused.
+ 2. "System Log": shows badge 0 messages (all system programs).
+ 3. "About SecureOS": static text: "SecureOS 0.9", "Capability-based microkernel", "Secure boot: Ed25519 verified programs", "Storage: XChaCha20-Poly1305 encrypted", "Screen: WIDTHxHEIGHT" (live values).
+ Initial layout: Terminal and System Log side by side in the work area (below the top bar) with margins, About centered and closed by default.
+ Mouse: cursor arrow (11x16 sprite drawn by code, white with black outline, drawn last), clamped to the screen. Left click on a window raises+focuses it; dragging the title bar moves it (clamped so the title bar stays reachable); click on "x" closes (hides) it.
+ ACTIVITIES OVERVIEW (toggled by clicking "Activities", by pressing+releasing the Super key (scancode 0xE0 0x5B), or Esc to leave): darkened wallpaper; all open windows shown as scaled-down previews (nearest-neighbour scale of their rendered content) arranged in a grid with titles under them; clicking one focuses it and leaves the overview. A bottom DOCK (rounded dark panel centered) with three app icons (simple drawn shapes: terminal ">_", log "list lines", about "i") and labels; clicking an icon opens/shows that window and leaves the overview. A search field look-alike at the top center with placeholder "Type to search" (typing filters the dock icons by name, case-insensitive).
+KEYBOARD: the compositor translates scancode set 1 (with 0xE0 prefix handling, both shifts, caps lock) to ASCII for the shell (send 1-byte messages to h2, same as the old kbd driver: '\n' for Enter, 8 for Backspace, printable ASCII incl. punctuation). Super+arrow Left/Right snaps the focused window to the left/right half of the work area; Super+Up maximizes it.
+INPUT MESSAGES (badge 1): [b'K', scancode] and [b'M', dx i16 LE, dy i16 LE, buttons].
+PERFORMANCE: redraw only when something changed (dirty flag); coalesce all pending messages before one redraw; after redraw blit only the dirty rectangle union (at least: whole screen for layout changes, cursor-only rectangles for pure mouse moves — restore the area under the old cursor from the back buffer).
+SECURITY NOTES in code comments: only the compositor holds the framebuffer; window title bars are drawn by the compositor (not clients) so titles cannot be spoofed; keys only go to the focused client.
+
+Return: user/Cargo.toml, user/src/bin/compositor.rs. Keep the code well structured (sections: framebuffer/blit, drawing primitives, text, windows, overview, input, main loop). It is long: be compact, no commentary outside code.
+Current user/Cargo.toml and lib.rs:
+FILE: user/Cargo.toml
+```
+[package]
+name = "user"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "display"
+path = "src/bin/display.rs"
+
+[[bin]]
+name = "kbd"
+path = "src/bin/kbd.rs"
+
+[[bin]]
+name = "input"
+path = "src/bin/input.rs"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+
+[[bin]]
+name = "buggy"
+path = "src/bin/buggy.rs"
+
+[[bin]]
+name = "fs"
+path = "src/bin/fs.rs"
+
+[[bin]]
+name = "shell"
+path = "src/bin/shell.rs"
+
+[[bin]]
+name = "app"
+path = "src/bin/app.rs"
+
+[[bin]]
+name = "disk"
+path = "src/bin/disk.rs"
+
+[[bin]]
+name = "sysfuzz"
+path = "src/bin/sysfuzz.rs"
+
+[[bin]]
+name = "net"
+path = "src/bin/net.rs"
+
+[dependencies]
+chacha20poly1305 = { version = "0.10", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = { version = "0.10", default-features = false }
+
+[profile.release]
+panic = "abort"
+```
+FILE: user/src/lib.rs
+```
+#![no_std]
+
+use core::arch::asm;
+
+pub mod font;
+
+const SYS_WRITE: u64 = 0;
+const SYS_YIELD: u64 = 1;
+const SYS_EXIT: u64 = 2;
+const SYS_GETPID: u64 = 3;
+const SYS_SEND: u64 = 4;
+const SYS_RECV: u64 = 5;
+const SYS_CAP_DROP: u64 = 6;
+const SYS_CAP_DERIVE: u64 = 7;
+const SYS_PORT_IN: u64 = 8;
+const SYS_PORT_OUT: u64 = 9;
+const SYS_IRQ_WAIT: u64 = 10;
+const SYS_FB_INFO: u64 = 11;
+const SYS_FB_MAP: u64 = 12;
+const SYS_PORT_IN16: u64 = 13;
+const SYS_PORT_OUT16: u64 = 14;
+const SYS_PORT_IN32: u64 = 15;
+const SYS_PORT_OUT32: u64 = 16;
+const SYS_DMA_MAP: u64 = 17;
+const SYS_CAP_INFO: u64 = 18;
+const SYS_MEM_MAP: u64 = 19;
+
+#[inline(always)]
+fn syscall0(number: u64) -> (u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    // SAFETY: Calls using this helper return in rax/rdx and preserve other registers.
+    unsafe {
+        asm!("int 0x80", in("rax") number, lateout("rax") rax, lateout("rdx") rdx, options(nostack));
+    }
+    (rax, rdx)
+}
+
+#[inline(always)]
+fn syscall3(number: u64, a: u64, b: u64, c: u64) -> (u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    // SAFETY: The ABI uses rax/rdi/rsi/rdx as inputs and may return in rax/rdx/r10.
+    unsafe {
+        asm!("int 0x80", in("rax") number, in("rdi") a, in("rsi") b, in("rdx") c,
+            lateout("rax") rax, lateout("rdx") rdx, lateout("r10") _, options(nostack));
+    }
+    (rax, rdx)
+}
+
+#[inline(always)]
+fn syscall4(number: u64, a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    // SAFETY: The ABI specifies rax/rdi/rsi/rdx/r10 as inputs and rax/rdx as outputs for these calls.
+    unsafe {
+        asm!("int 0x80", in("rax") number, in("rdi") a, in("rsi") b, in("rdx") c,
+            in("r10") d, lateout("rax") rax, lateout("rdx") rdx, options(nostack));
+    }
+    (rax, rdx)
+}
+
+#[inline(always)]
+fn syscall_recv(number: u64, cap: u64, ptr: u64, len: u64) -> (u64, u64, u64) {
+    let rax: u64;
+    let rdx: u64;
+    let r10: u64;
+    // SAFETY: The recv ABI uses rdi/rsi/rdx as inputs and returns rax/rdx/r10.
+    unsafe {
+        asm!("int 0x80", in("rax") number, in("rdi") cap, in("rsi") ptr, in("rdx") len,
+            inout("r10") 0u64 => r10, lateout("rax") rax, lateout("rdx") rdx, options(nostack));
+    }
+    (rax, rdx, r10)
+}
+
+fn result(value: u64) -> Result<u64, i64> {
+    if (value as i64) < 0 { Err(value as i64) } else { Ok(value) }
+}
+
+pub fn print(cap: u64, text: &str) -> Result<u64, i64> {
+    let mut sent = 0;
+    for chunk in text.as_bytes().chunks(64) { sent += send_bytes(cap, chunk)?; }
+    Ok(sent)
+}
+
+pub fn yield_now() -> Result<u64, i64> { result(syscall0(SYS_YIELD).0) }
+
+pub fn exit(code: u64) -> ! {
+    let _ = syscall3(SYS_EXIT, code, 0, 0);
+    loop { core::hint::spin_loop(); }
+}
+
+pub fn send_bytes(cap: u64, data: &[u8]) -> Result<u64, i64> {
+    result(syscall4(SYS_SEND, cap, data.as_ptr() as u64, data.len() as u64, u64::MAX).0)
+}
+
+pub fn send(cap: u64, data: &[u8], grant: Option<u64>) -> Result<u64, i64> {
+    result(syscall4(SYS_SEND, cap, data.as_ptr() as u64, data.len() as u64, grant.unwrap_or(u64::MAX)).0)
+}
+
+pub struct Recv { pub len: usize, pub cap: Option<u64>, pub badge: u64 }
+
+pub fn recv(cap: u64, buffer: &mut [u8]) -> Result<Recv, i64> {
+    let (count, received_cap, badge) = syscall_recv(SYS_RECV, cap, buffer.as_mut_ptr() as u64, buffer.len() as u64);
+    if (count as i64) < 0 { Err(count as i64) } else {
+        Ok(Recv { len: count as usize, cap: if received_cap == u64::MAX { None } else { Some(received_cap) }, badge })
+    }
+}
+
+pub fn recv_blocking(cap: u64, buffer: &mut [u8]) -> Recv {
+    loop {
+        match recv(cap, buffer) {
+            Ok(message) => return message,
+            Err(_) => { let _ = yield_now(); }
+        }
+    }
+}
+
+pub fn cap_drop(cap: u64) -> Result<u64, i64> { result(syscall3(SYS_CAP_DROP, cap, 0, 0).0) }
+pub fn cap_derive(cap: u64, rights: u64) -> Result<u64, i64> { result(syscall3(SYS_CAP_DERIVE, cap, rights, 0).0) }
+pub fn port_in(cap: u64, port: u64) -> Result<u64, i64> { result(syscall3(SYS_PORT_IN, cap, port, 0).0) }
+pub fn port_out(cap: u64, port: u64, value: u64) -> Result<u64, i64> { result(syscall4(SYS_PORT_OUT, cap, port, value, 0).0) }
+pub fn port_in16(cap: u64, port: u64) -> Result<u64, i64> { result(syscall3(SYS_PORT_IN16, cap, port, 0).0) }
+pub fn port_out16(cap: u64, port: u64, value: u64) -> Result<u64, i64> { result(syscall4(SYS_PORT_OUT16, cap, port, value, 0).0) }
+pub fn port_in32(cap: u64, port: u64) -> Result<u64, i64> { result(syscall3(SYS_PORT_IN32, cap, port, 0).0) }
+pub fn port_out32(cap: u64, port: u64, value: u64) -> Result<u64, i64> { result(syscall4(SYS_PORT_OUT32, cap, port, value, 0).0) }
+pub fn dma_map(cap: u64, address: u64) -> Result<u64, i64> { result(syscall3(SYS_DMA_MAP, cap, address, 0).0) }
+
+/// Returns `(kind, detail)` for a caller-owned capability. Memory is kind 7;
+/// its detail is the page quota.
+pub fn cap_info(cap: u64) -> Result<(u64, u64), i64> {
+    let (kind, detail) = syscall3(SYS_CAP_INFO, cap, 0, 0);
+    result(kind).map(|k| (k, detail))
+}
+
+/// On success returns 0. If physical memory runs out, a mapped prefix may remain.
+pub fn mem_map(cap: u64, vaddr: u64, pages: u64) -> Result<u64, i64> {
+    result(syscall3(SYS_MEM_MAP, cap, vaddr, pages).0)
+}
+
+pub fn irq_wait(cap: u64) -> Result<u64, i64> { result(syscall3(SYS_IRQ_WAIT, cap, 0, 0).0) }
+
+pub fn rdrand64() -> Option<u64> {
+    // SAFETY: CPUID is available on x86-64 and the queried leaf is defined.
+    let features = unsafe { core::arch::x86_64::__cpuid(1) };
+    if features.ecx & (1 << 30) == 0 { return None; }
+    for _ in 0..10 {
+        let value: u64;
+        let success: u8;
+        // SAFETY: RDRAND is supported and reports a valid result via CF.
+        unsafe {
+            asm!("rdrand {}", "setc {}", out(reg) value, out(reg_byte) success, options(nomem, nostack));
+        }
+        if success != 0 { return Some(value); }
+    }
+    None
+}
+
+#[repr(C)]
+pub struct FbInfo { pub width: u64, pub height: u64, pub stride: u64, pub bpp: u64, pub format: u64, pub byte_len: u64 }
+
+pub fn fb_info(cap: u64, info: &mut FbInfo) -> Result<u64, i64> {
+    result(syscall3(SYS_FB_INFO, cap, info as *mut FbInfo as u64, 0).0)
+}
+pub fn fb_map(cap: u64, address: u64) -> Result<u64, i64> { result(syscall3(SYS_FB_MAP, cap, address, 0).0) }
+
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[no_mangle]
+        pub extern "C" fn _start() -> ! { $main(); $crate::exit(0) }
+        #[panic_handler]
+        fn panic(_info: &core::panic::PanicInfo<'_>) -> ! { $crate::exit(101) }
+    };
+}
+```

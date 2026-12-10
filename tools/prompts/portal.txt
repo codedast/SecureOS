@@ -1,0 +1,72 @@
+SecureOS: add "open file in app" through a secure file portal. You write two small changes to existing Rust no_std apps. Return ONLY the replacement code blocks described below, each in a fenced block preceded by a line 'FILE: <path> REPLACE <name>'. Each block must be complete, compile against the context given, and contain no placeholders. No heap. English UI strings.
+
+HOW THE PORTAL WORKS (already implemented in the file server and compositor):
+- The Files app (fs badge 5, root /home/user) sends the file server a grant request ['g', path_len u8, path bytes] (path relative to /home/user, no leading '/'). Reply [b'O'] on success or [b'E', reason]. After that the Text Editor (fs badge 3) can stat/read/write EXACTLY that path and nothing else ("denied" otherwise). A new grant replaces the old one.
+- Then Files sends the compositor (cap handle 0, plain send_bytes, no grant) the message ['o', path_len u8, path bytes]. The compositor forwards exactly these bytes to the Text Editor as an event and raises the editor window.
+
+=== CHANGE 1: user/src/bin/files.rs, REPLACE fn open_selected ===
+Context (existing code you can use):
+  struct FsClient { request: [u8; 512], reply: [u8; 8192] } with
+    fn request_start(&mut self, op: u8, path: &[u8]) -> Result<usize, &'static [u8]>  // writes [op, len, path] into self.request, returns length; errors if path > 240
+    fn exchange(&mut self, request_len: usize) -> Result<usize, &'static [u8]>          // sends self.request[..n] and waits; Ok only for an [b'O',..] reply; Err(text) otherwise
+  struct Model { entries: [Entry; 256], count: usize, selected: usize, path: FixedPath, history: [FixedPath; N], history_len: usize, locked: bool, ... }
+    fn set_message(&mut self, text: &[u8], error: bool)
+  Entry has .kind (1 file, 2 folder). FixedPath has fn as_slice(&self) -> &[u8] and pub len.
+  fn entry_path(model: &Model, index: usize) -> Option<FixedPath>   // path of the entry relative to /home/user
+  fn list_folder(fs: &mut FsClient, model: &mut Model) -> Result<(), &'static [u8]>
+  fn load_preview(fs: &mut FsClient, model: &mut Model)
+  user::send_bytes(cap: u64, data: &[u8]) -> Result<u64, i64>
+
+Current function (keep the folder branch EXACTLY as is, only replace the else-branch):
+```rust
+fn open_selected(fs: &mut FsClient, model: &mut Model) {
+    if model.selected >= model.count {
+        return;
+    }
+    let entry = model.entries[model.selected];
+    if entry.kind == 2 {
+        if let Some(path) = entry_path(model, model.selected) {
+            if model.history_len == model.history.len() {
+                let n = model.history.len();
+                model.history.copy_within(1..n, 0);
+                model.history_len -= 1;
+            }
+            model.history[model.history_len] = model.path;
+            model.history_len += 1;
+            model.path = path;
+            model.selected = 0;
+            match list_folder(fs, model) {
+                Ok(()) => model.set_message(b"Folder opened", false),
+                Err(e) => {
+                    model.locked = e == b"Disk is locked - unlock it in Terminal";
+                    model.set_message(e, true);
+                }
+            }
+        }
+    } else {
+        model.set_message(b"Opening files in apps comes later", false);
+        load_preview(fs, model);
+    }
+}
+```
+New else-branch: get the entry path (None -> message "Path too long", error). Path must be 1..=240 bytes. Grant it: n = fs.request_start(b'g', path)?-style handling (match, on Err show the error text as an error message and return), then fs.exchange(n) (on Err show it and return). Then build a local [u8; 242] message ['o', len, path] and send_bytes(0, ..); on Err show "Text Editor is not running" (error). On success message "Opened in Text Editor" (not error). Keep calling load_preview(fs, model) at the end of the else-branch in all cases.
+
+=== CHANGE 2: user/src/bin/texteditor.rs ===
+Context: main loop matches `event: &[u8]` with arms like `[b'k', 11] => {...}`; there is `fn open_file(editor: &mut Editor, name: &[u8], reply: &mut [u8; 600])` (validates the path, loads it, sets name/title/message), `let mut reply = [0u8; 600];` and `let mut dirty = false;` in scope, and `fn valid_name(path: &[u8]) -> bool`.
+Give a block 'FILE: user/src/bin/texteditor.rs REPLACE portal arm': ONE new match arm to insert before the `[b'k', 12] =>` arm:
+  `[b'o', len, path @ ..] if path.len() == *len as usize => { ... }` that copies the path into a local [u8; PATH_MAX] buffer (PATH_MAX = 120 is a const; if path.len() > PATH_MAX call editor.set_message(b"Path too long", true)), calls open_file(editor, &buf[..n], &mut reply) and sets dirty = true.
+Also give a block 'FILE: user/src/bin/texteditor.rs REPLACE fn fs_error' — a complete new version of:
+```rust
+fn fs_error(reply: &[u8]) -> &'static [u8] {
+    if reply.starts_with(b"not found") {
+        b"not found"
+    } else if reply.starts_with(b"locked") {
+        b"disk is locked"
+    } else if reply.starts_with(b"io error") {
+        b"io error"
+    } else {
+        b"bad request"
+    }
+}
+```
+that additionally maps a reply starting with b"denied" to b"Access denied - open files from the Files app". Keep the other mappings. (If the real function has more arms you do not see, that is fine: just return this complete version.)

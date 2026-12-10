@@ -1,0 +1,185 @@
+Phase 7a of SecureOS: VERIFIED BOOT of user programs with Ed25519 signatures. Do not ask questions; return complete files.
+IMPORTANT: do NOT implement any cryptography yourself. Use the audited crate ed25519-compact = { version = "2", default-features = false } in the kernel (no_std) and ed25519-compact = "2" (with its default `random` feature) in the host tool.
+
+1. New host crate `signer/` (add to root workspace members; return root Cargo.toml):
+   - Usage: signer <keys_dir> <file>...  
+   - If <keys_dir>/signing.key does not exist: generate a new KeyPair, write the 64-byte secret key to signing.key and the 32-byte public key to public.key (create the dir). Never print the secret key.
+   - For each <file>: sign the exact file bytes, write the 64-byte signature to "<file>.sig". Print "signed <file>".
+2. Kernel (kernel/Cargo.toml adds ed25519-compact as above):
+   - kernel/src/secboot.rs: `static PUBLIC_KEY: &[u8; 32] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../keys/public.key"));`
+     `pub fn verify(name: &str, image: &[u8], sig: &[u8; 64]) -> bool` using ed25519_compact::PublicKey::from_slice + Signature::from_slice + verify. On success println "[SECBOOT] {name}: signature OK", on failure println "[SECBOOT] {name}: INVALID SIGNATURE - refused". Never panic.
+   - main.rs: every user program is embedded together with its signature: a macro `program!("display")` expanding to (name, include_bytes!(.../release/display), include_bytes!(.../release/display.sig)). Before spawning, verify; if verification fails, do NOT spawn it (print [FAIL] and continue with the others, except display/kbd/fs/shell which are required: halt if they fail).
+   - Tamper test at boot: also embed `hello` + hello.sig (caps: h0 DISPLAY SEND). First copy hello into a heap Vec, flip one byte in the middle (xor 0x01), and attempt verify+spawn under the name "hello (tampered)" -> must be refused. Then spawn the genuine hello -> must pass and run.
+   - println at the end of boot: "[SECBOOT] chain: kernel -> N programs verified, M refused".
+3. Keep everything else in main.rs exactly as is (same endpoints, caps, order).
+
+Return: Cargo.toml (root), signer/Cargo.toml, signer/src/main.rs, kernel/Cargo.toml, kernel/src/secboot.rs, kernel/src/main.rs.
+
+Current files:
+FILE: Cargo.toml
+```
+[workspace]
+members = ["kernel", "builder", "user"]
+resolver = "2"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+```
+FILE: kernel/Cargo.toml
+```
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bootloader_api = "0.11"
+x86_64 = "0.15"
+spin = "0.9"
+linked_list_allocator = "0.10"
+```
+FILE: kernel/src/main.rs
+```
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+extern crate alloc;
+
+mod cap;
+mod console;
+mod elf;
+mod fb;
+mod font;
+mod gdt;
+mod heap;
+mod interrupts;
+mod ipc;
+mod memory;
+mod pic;
+mod process;
+mod scheduler;
+mod serial;
+mod syscall;
+mod trap;
+
+use bootloader_api::{
+    config::{BootloaderConfig, Mapping},
+    entry_point, BootInfo,
+};
+use core::panic::PanicInfo;
+use x86_64::instructions::interrupts as cpu_interrupts;
+
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
+
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    cpu_interrupts::disable();
+    serial::init();
+    console::init(boot_info.framebuffer.take());
+    println!("[ OK ] Console initialized");
+    gdt::init();
+    println!("[ OK ] GDT + TSS loaded");
+    interrupts::init();
+    println!("[ OK ] IDT loaded");
+
+    let Some(offset) = boot_info.physical_memory_offset.into_option() else { halt_forever() };
+    let boot_info_ref: &'static BootInfo = boot_info;
+    memory::init(offset, &boot_info_ref.memory_regions);
+    pic::init();
+    println!("[ OK ] PIC + PIT initialized");
+    // SAFETY: NX is enabled through the architectural EFER register before
+    // user processes are started.
+    unsafe {
+        x86_64::registers::model_specific::Efer::update(|f| {
+            f.insert(x86_64::registers::model_specific::EferFlags::NO_EXECUTE_ENABLE)
+        });
+    }
+    if !heap::init() { fail("kernel heap") }
+    println!("[ OK ] NX enabled, kernel heap initialized");
+    scheduler::init();
+    println!("[ OK ] scheduler initialized");
+
+    let display_ep = ipc::create_endpoint();
+    let shell_in_ep = ipc::create_endpoint();
+    let fs_ep = ipc::create_endpoint();
+    let shell_reply_ep = ipc::create_endpoint();
+    let app_reply_ep = ipc::create_endpoint();
+
+    println!("[ .. ] handing the screen to the user-mode display driver");
+    let Some((fb_phys, fb_info)) = console::release_screen() else { fail("screen handover") };
+    crate::fb::set(fb_phys, fb_info);
+
+    let display = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/user/x86_64-unknown-none/release/display"));
+    let kbd = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/user/x86_64-unknown-none/release/kbd"));
+    let fs = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/user/x86_64-unknown-none/release/fs"));
+    let shell = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/user/x86_64-unknown-none/release/shell"));
+    let app = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/user/x86_64-unknown-none/release/app"));
+
+    let display_caps = [
+        cap::Capability { object: cap::Object::Framebuffer, rights: cap::Rights::MAP, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(display_ep), rights: cap::Rights::RECV, badge: 0 },
+    ];
+    let kbd_caps = [
+        cap::Capability { object: cap::Object::IoPort { base: 0x60, len: 1 }, rights: cap::Rights::IN, badge: 0 },
+        cap::Capability { object: cap::Object::Irq(1), rights: cap::Rights::RECV, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(shell_in_ep), rights: cap::Rights::SEND, badge: 0 },
+    ];
+    let fs_caps = [
+        cap::Capability { object: cap::Object::Endpoint(fs_ep), rights: cap::Rights::RECV, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(shell_reply_ep), rights: cap::Rights::SEND, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(app_reply_ep), rights: cap::Rights::SEND, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(display_ep), rights: cap::Rights::SEND, badge: 0 },
+    ];
+    let shell_caps = [
+        cap::Capability { object: cap::Object::Endpoint(shell_in_ep), rights: cap::Rights::RECV, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(display_ep), rights: cap::Rights::SEND, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(fs_ep), rights: cap::Rights::SEND, badge: 1 },
+        cap::Capability { object: cap::Object::Endpoint(shell_reply_ep), rights: cap::Rights::RECV, badge: 0 },
+    ];
+    let app_caps = [
+        cap::Capability { object: cap::Object::Endpoint(fs_ep), rights: cap::Rights::SEND, badge: 2 },
+        cap::Capability { object: cap::Object::Endpoint(app_reply_ep), rights: cap::Rights::RECV, badge: 0 },
+        cap::Capability { object: cap::Object::Endpoint(display_ep), rights: cap::Rights::SEND, badge: 0 },
+    ];
+
+    for (name, elf, caps) in [
+        ("display", &display[..], &display_caps[..]),
+        ("kbd", &kbd[..], &kbd_caps[..]),
+        ("fs", &fs[..], &fs_caps[..]),
+        ("shell", &shell[..], &shell_caps[..]),
+        ("app", &app[..], &app_caps[..]),
+    ] {
+        if !scheduler::spawn(elf, caps) { fail(name) }
+        println!("[ OK ] spawned {}", name);
+    }
+    println!("[ OK ] user-space drivers started");
+    cpu_interrupts::enable();
+    loop { x86_64::instructions::hlt(); }
+}
+
+fn fail(what: &str) -> ! {
+    println!("[FAIL] {}", what);
+    halt_forever()
+}
+
+fn halt_forever() -> ! {
+    cpu_interrupts::disable();
+    loop { x86_64::instructions::hlt(); }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    cpu_interrupts::disable();
+    serial_println!("SecureOS panic: {}", info);
+    halt_forever()
+}
+```

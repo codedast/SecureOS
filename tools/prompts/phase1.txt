@@ -1,0 +1,14 @@
+Write the minimal first boot of a Rust x86_64 kernel for a project named "SecureOS".
+
+Layout (cargo workspace at repo root):
+- Cargo.toml (workspace, members = ["kernel", "builder"], resolver = "2"; profile.dev and profile.release panic = "abort")
+- kernel/Cargo.toml : crate "kernel", depends on bootloader_api = "0.11". Built for target x86_64-unknown-none.
+- kernel/src/main.rs : #![no_std] #![no_main]. Use bootloader_api::entry_point!. In kernel_main:
+  1. init COM1 serial (port 0x3F8) with raw port I/O (inline asm in/out, no external crates) and print "SecureOS: kernel booted" line.
+  2. Take boot_info.framebuffer, fill background dark blue, draw text "SecureOS v0.1 - kernel booted" using a tiny built-in 8x8 bitmap font (only the needed ASCII glyphs: uppercase, lowercase, digits, space, '.', '-', ':') scaled 2x, white. Handle pixel formats Rgb, Bgr, U8 correctly using bytes_per_pixel and stride.
+  3. Loop forever with `hlt`.
+  panic_handler prints to serial and halts.
+- builder/Cargo.toml : host binary crate "builder", depends on bootloader = "0.11". Its build.rs is NOT needed; instead main.rs takes the kernel ELF path as argv[1] and writes BIOS disk image to argv[2] using bootloader::BiosBoot::new(&kernel).create_disk_image(&out).
+- .cargo/config.toml : nothing target-wide (builder is host). 
+
+Keep each file complete and compiling. No other crates. Document every unsafe block with a SAFETY comment.
