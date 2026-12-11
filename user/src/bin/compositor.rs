@@ -76,6 +76,11 @@ const EDITOR_BADGE: u64 = 20;
 const GUARDIAN_BADGE: u64 = 24;
 /// The AI assistant: may only REQUEST the typed tools in `assistant_tool`.
 const ASSISTANT_BADGE: u64 = 25;
+/// The guardian's System Log channel (the shared log channel is badge 0).
+const GUARDIAN_LOG_BADGE: u64 = 26;
+/// Log tags only trusted writers may use: the compositor writes audit lines
+/// itself, and only GUARDIAN_LOG_BADGE may write guardian lines.
+const RESERVED_TAGS: [&[u8]; 2] = [b"[assistant-audit]", b"[guardian]"];
 
 const BUILTIN_COUNT: usize = 3;
 const WINDOW_COUNT: usize = BUILTIN_COUNT + CLIENTS.len();
@@ -1396,7 +1401,21 @@ fn main() {
                     _ => {}
                 },
                 10 => desk.output(0, bytes),
-                0 => desk.output(1, bytes),
+                GUARDIAN_LOG_BADGE => desk.output(1, bytes),
+                // Many programs share badge 0: defuse any reserved tag so they
+                // cannot forge audit or guardian lines in the System Log.
+                0 => {
+                    let mut line = [0u8; 256];
+                    let n = bytes.len().min(line.len());
+                    line[..n].copy_from_slice(&bytes[..n]);
+                    for tag in RESERVED_TAGS {
+                        let mut i = 0;
+                        while i + tag.len() <= n {
+                            if &line[i..i + tag.len()] == tag { line[i] = b'?'; i += tag.len(); } else { i += 1; }
+                        }
+                    }
+                    desk.output(1, &line[..n]);
+                }
                 _ => {}
             }
         }

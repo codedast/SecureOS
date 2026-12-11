@@ -131,7 +131,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Capability { object: Object::SecurityEvents, rights: Rights::RECV, badge: 0 },
         recv(guardian_ep),
         send(compositor_ep, 24),
-        log,
+        // Its own log badge: only lines from badge 26 may carry "[guardian]".
+        send(compositor_ep, 26),
     ];
     let input_caps = [io(0x60, 1), io(0x64, 1), irq(1), irq(12), send(compositor_ep, 1)];
     let disk_caps = [io(0x1f0, 8), io(0x3f6, 1), recv(disk_ep), send(disk_reply_ep, 0), log];
@@ -268,13 +269,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let hello_signature: &[u8; 64] = hello_sig.try_into().unwrap_or_else(|_| fail("invalid embedded signature"));
     let mut tampered = Vec::from(&hello[..]);
     if !tampered.is_empty() { let mid = tampered.len() / 2; tampered[mid] ^= 1; }
-    if secboot::verify("hello (tampered)", &tampered, hello_signature) {
-        if scheduler::spawn(&tampered, &log_caps, process::Personality::Native, None).is_none() { fail("hello (tampered)") }
-        verified += 1;
-    } else {
-        refused += 1;
-        println!("[FAIL] hello (tampered) refused");
-    }
+    // If signature checking accepts a corrupted image, nothing can be trusted: stop.
+    if !secboot::self_test(&tampered, hello_signature) { fail("secure boot self-test"); }
+    drop(tampered);
     if !secboot::verify(hello_name, hello, hello_signature) {
         refused += 1;
         println!("[FAIL] hello refused");
