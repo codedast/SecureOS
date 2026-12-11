@@ -18,7 +18,7 @@
     <style>
       .grid { stroke: #ffffff; stroke-opacity: .05; }
       .t1 { font: 800 76px 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; fill: #f1f1f4; letter-spacing: 1px; }
-      .t2 { font: 500 25px 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; fill: #c8c9d6; }
+      .t2 { font: 500 21px 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; fill: #c8c9d6; }
       .chip { font: 600 15px 'Cascadia Code', Consolas, 'Courier New', monospace; fill: #e6e6ee; }
       .fade1 { opacity: 0; animation: up .9s .2s ease-out forwards; }
       .fade2 { opacity: 0; animation: up .9s .6s ease-out forwards; }
