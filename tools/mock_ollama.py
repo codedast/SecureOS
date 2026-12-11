@@ -49,4 +49,5 @@ class Handler(BaseHTTPRequestHandler):
         self.reply({"model": data.get("model"), "message": {"role": "assistant", "content": text}, "done": True})
 
 
-HTTPServer(("127.0.0.1", 11434), Handler).serve_forever()
+import sys
+HTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 11434), Handler).serve_forever()

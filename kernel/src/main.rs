@@ -101,6 +101,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let net_ep = ipc::create_endpoint();
     let shell_net_reply_ep = ipc::create_endpoint();
     let assistant_in_ep = ipc::create_endpoint();
+    let login_in_ep = ipc::create_endpoint();
+    let broker_ep = ipc::create_endpoint();
     let assistant_net_reply_ep = ipc::create_endpoint();
     let send = |ep, badge| Capability { object: Object::Endpoint(ep), rights: Rights::SEND, badge };
     let recv = |ep| Capability { object: Object::Endpoint(ep), rights: Rights::RECV, badge: 0 };
@@ -119,9 +121,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         send(editor_in_ep, 0), send(lterm_in_ep, 21),
         send(files_in_ep, 0), // h7: events to the Files app (client badge 22)
         send(settings_in_ep, 0), // h8: events to the Settings app (client badge 23)
-        // h9/h10: the login screen. Badge 7 may only unlock the disk (no file access);
-        // the passphrase is typed into the compositor and never reaches any client.
-        send(fs_ep, 7), recv(login_reply_ep),
+        // h9: key events to the login program while the disk is locked. The
+        // compositor has NO file-server capability and never holds the passphrase.
+        send(login_in_ep, 0),
+        // h10: the user's decisions in permission dialogs, to the tool broker.
+        send(broker_ep, 1),
         send(assistant_in_ep, 0), // h11: events to the AI assistant (client badge 25)
     ];
     // Security guardian: READ-ONLY kernel security events, reports from the
@@ -184,7 +188,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         map(Object::Memory { max_pages: 4096 }),
         send(net_ep, 2),
         recv(assistant_net_reply_ep),
+        send(broker_ep, 25), // h5: tool REQUESTS to the broker
     ];
+    // Login: owns the passphrase and the ONLY disk-unlock capability (fs badge 7,
+    // which can do nothing else). It gets key events and reports status only.
+    let login_caps = [recv(login_in_ep), send(fs_ep, 7), recv(login_reply_ep), send(compositor_ep, 27)];
+    // Tool broker: the assistant's requests go here, never to the compositor.
+    // It can only ask the compositor (badge 28) and write audit lines (badge 29).
+    let broker_caps = [recv(broker_ep), send(compositor_ep, 28), send(compositor_ep, 29), send(assistant_in_ep, 0)];
     let editor_caps = [
         Capability { object: Object::Endpoint(compositor_ep), rights: Rights::SEND | Rights::GRANT, badge: 20 },
         recv(editor_in_ep),
@@ -203,6 +214,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     for ((name, elf, sig), caps, required) in [
         (program!("compositor"), &compositor_caps[..], true),
         (program!("guardian"), &guardian_caps[..], true),
+        (program!("login"), &login_caps[..], true),
+        (program!("broker"), &broker_caps[..], true),
         (program!("input"), &input_caps[..], true),
         (program!("disk"), &disk_caps[..], true),
         (program!("fs"), &fs_caps[..], true),

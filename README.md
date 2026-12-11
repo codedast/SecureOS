@@ -101,8 +101,9 @@ The kernel only does the basics: memory, scheduling, messages and permission che
 3. **Only signed code runs.** Ed25519 over every program image.
 4. **Data at rest is authenticated, not just encrypted.** Any change on disk is detected.
 5. **The user decides.** Sensitive actions (like an AI changing settings) need a real click in a dialog drawn by the compositor.
-6. **Observe, then alert.** The guardian has read-only access to the kernel's security log. Even if it were fooled, it cannot act.
-7. **AI is untrusted by design.** The assistant runs with fewer rights than any other app; a prompt injection can at worst produce a bad *suggestion*.
+6. **Small programs hold the power.** The disk passphrase and the only disk-unlock capability live in a tiny separate `login` program (the compositor only draws dots). The assistant's tool requests go to a small `broker` that applies the policy and writes the audit log; the compositor still performs a sensitive action only after the user's click, so even the broker cannot skip the user.
+7. **Observe, then alert.** The guardian has read-only access to the kernel's security log. Even if it were fooled, it cannot act.
+8. **AI is untrusted by design.** The assistant runs with fewer rights than any other app; a prompt injection can at worst produce a bad *suggestion*.
 
 ## Roadmap
 

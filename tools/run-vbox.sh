@@ -6,7 +6,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 V="/c/Program Files/Oracle/VirtualBox/VBoxManage.exe"; W="$(cygpath -w "$PWD")"
 RUSTFLAGS="-C relocation-model=static -C code-model=large --cfg poly1305_force_soft --cfg chacha20_force_soft -C link-arg=-T$(cygpath -m "$PWD")/user/link.ld" cargo build -p user -p linuxapp --release --target x86_64-unknown-none --target-dir target/user
 R=target/user/x86_64-unknown-none/release
-cargo run -q -p signer --release -- keys $R/compositor $R/guardian $R/input $R/vboxmouse $R/display $R/kbd $R/fs $R/shell $R/texteditor $R/files $R/settings $R/assistant $R/linuxd $R/files $R/app $R/hello $R/buggy $R/disk $R/sysfuzz $R/linuxapp $R/net third_party/bin/busybox
+cargo run -q -p signer --release -- keys $R/compositor $R/guardian $R/login $R/broker $R/input $R/vboxmouse $R/display $R/kbd $R/fs $R/shell $R/texteditor $R/files $R/settings $R/assistant $R/linuxd $R/files $R/app $R/hello $R/buggy $R/disk $R/sysfuzz $R/linuxapp $R/net third_party/bin/busybox
 cargo build -p kernel --release --target x86_64-unknown-none
 cargo run -q -p builder --release -- target/x86_64-unknown-none/release/kernel secureos.img uefi
 python -c "import os;n='secureos.img';s=os.path.getsize(n);open(n,'ab').write(b'\0'*((-s)%(1<<20)))"

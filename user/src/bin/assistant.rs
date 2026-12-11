@@ -15,6 +15,8 @@ const EVENTS: u64 = 1;
 const MEMORY: u64 = 2;
 const NET: u64 = 3;
 const NET_REPLY: u64 = 4;
+/// h5: tool requests go to the broker (the compositor no longer accepts them).
+const BROKER: u64 = 5;
 
 const BG: u32 = 0x242424;
 const HEADER: u32 = 0x2d2d2d;
@@ -589,7 +591,7 @@ fn display_reply(chat: &mut Ring<24, 1500>, text: &[u8], truncated: bool) {
                     chat.push(Role::Assistant, &out.bytes[..out.len]);
                     out.len = 0;
                 }
-                let notice = if user::send_bytes(COMPOSITOR, &[b'A', request.tool, request.arg]).is_ok() {
+                let notice = if user::send_bytes(BROKER, &[b'A', request.tool, request.arg]).is_ok() {
                     request.notice
                 } else {
                     b"[Tool request failed]"

@@ -1,10 +1,12 @@
-use core::ptr::write_volatile;
-use core::sync::atomic::{compiler_fence, Ordering};
+//! Login screen VIEW. It holds no secret and no capability: the separate
+//! `login` program owns the passphrase and the only disk-unlock capability.
+//! The compositor forwards key events to it (see `event`) and draws the
+//! status it reports (number of dots, state, message) with `update`.
 
 use super::{Canvas, Font, Key, Rect, LIGHT, MUTED};
 
-pub const LOGIN_FS: u64 = 9;
-pub const LOGIN_REPLY: u64 = 10;
+/// h9: key events to the login program.
+pub const LOGIN_IN: u64 = 9;
 
 const ACCENT: u32 = 0x3584e4;
 const BAR: u32 = 0x1e1e1e;
@@ -23,7 +25,6 @@ enum State {
 }
 
 pub struct Login {
-    pass: [u8; 32],
     len: usize,
     state: State,
     failures: u8,
@@ -32,116 +33,47 @@ pub struct Login {
 
 impl Login {
     pub fn new() -> Self {
-        Self {
-            pass: [0; 32],
-            len: 0,
-            state: State::Typing,
-            failures: 0,
-            message: b"",
-        }
+        Self { len: 0, state: State::Typing, failures: 0, message: b"" }
     }
 
     pub fn unlocked(&self) -> bool {
         self.state == State::Unlocked
     }
 
-    pub fn key(&mut self, key: Key) -> bool {
-        if self.state != State::Typing {
-            return false;
-        }
-
+    /// Turns a key into an event for the login program: [b'c', byte],
+    /// [b'b'], [b'x'] or [b'e']. Returns the message and its length.
+    pub fn event(key: Key) -> Option<([u8; 2], usize)> {
         match key {
-            Key::Ascii(byte @ 32..=126) => {
-                if let Some(slot) = self.pass.get_mut(self.len) {
-                    *slot = byte;
-                    self.len += 1;
-                    true
-                } else {
-                    false
-                }
-            }
-            Key::Ascii(8) => {
-                if self.len == 0 {
-                    return false;
-                }
-                self.len -= 1;
-                if let Some(slot) = self.pass.get_mut(self.len) {
-                    zeroize(core::slice::from_mut(slot));
-                }
-                true
-            }
-            Key::Escape => {
-                let changed = self.len != 0;
-                zeroize(&mut self.pass);
-                self.len = 0;
-                changed
-            }
-            Key::Ascii(b'\n') | Key::Special(9) => {
-                if self.len == 0 {
-                    self.message = PROMPT;
-                } else {
-                    self.submit();
-                }
-                true
-            }
-            _ => false,
+            Key::Ascii(8) => Some(([b'b', 0], 1)),
+            Key::Ascii(b'\n') | Key::Special(9) => Some(([b'e', 0], 1)),
+            Key::Ascii(byte @ 32..=126) => Some(([b'c', byte], 2)),
+            Key::Escape => Some(([b'x', 0], 1)),
+            _ => None,
         }
     }
 
-    fn submit(&mut self) {
-        let mut request = [0u8; 34];
-        let [opcode, _, ..] = &mut request;
-        *opcode = b'U';
-
-        let end = 2 + self.len;
-        let sent = match (request.get_mut(2..end), self.pass.get(..self.len)) {
-            (Some(payload), Some(pass)) => {
-                payload.copy_from_slice(pass);
-                request
-                    .get(..end)
-                    .map_or(false, |bytes| user::send_bytes(LOGIN_FS, bytes).is_ok())
-            }
-            _ => false,
+    /// Status from the login program: [b'S', len, state, failures, msg].
+    /// Returns true when the screen must be redrawn.
+    pub fn update(&mut self, bytes: &[u8]) -> bool {
+        let [b'S', len, state, failures, msg] = *bytes else { return false };
+        self.len = usize::from(len.min(32));
+        self.state = match state {
+            0 => State::Typing,
+            1 => State::Waiting,
+            2 => State::LockedOut,
+            3 => State::Unlocked,
+            _ => return false,
         };
-
-        zeroize(&mut request);
-        zeroize(&mut self.pass);
-        self.len = 0;
-
-        if sent {
-            self.state = State::Waiting;
-            self.message = UNLOCKING;
-        } else {
-            self.state = State::Typing;
-            self.message = b"File server unavailable";
-        }
-    }
-
-    pub fn reply(&mut self, bytes: &[u8]) -> bool {
-        if self.state != State::Waiting {
-            return false;
-        }
-
-        let text = bytes.get(1..).unwrap_or_default();
-        if bytes.first() == Some(&b'O') || text.starts_with(b"already unlocked") {
-            self.state = State::Unlocked;
-            self.message = b"";
-        } else if text.starts_with(b"locked out") {
-            self.state = State::LockedOut;
-            self.message = LOCKED_OUT;
-        } else if text.starts_with(b"wrong passphrase") {
-            self.failures = self.failures.saturating_add(1);
-            if self.failures >= 3 {
-                self.state = State::LockedOut;
-                self.message = LOCKED_OUT;
-            } else {
-                self.state = State::Typing;
-                self.message = b"Wrong passphrase. Try again.";
-            }
-        } else {
-            self.state = State::Typing;
-            self.message = b"Could not unlock the disk";
-        }
+        self.failures = failures.min(3);
+        self.message = match msg {
+            1 => UNLOCKING,
+            2 => PROMPT,
+            3 => b"Wrong passphrase. Try again.",
+            4 => LOCKED_OUT,
+            5 => b"File server unavailable",
+            6 => b"Could not unlock the disk",
+            _ => b"",
+        };
         true
     }
 
@@ -282,18 +214,4 @@ impl Login {
             false,
         );
     }
-}
-
-impl Drop for Login {
-    fn drop(&mut self) {
-        zeroize(&mut self.pass);
-    }
-}
-
-fn zeroize(bytes: &mut [u8]) {
-    for byte in bytes {
-        // SAFETY: The mutable reference identifies a live, writable byte in the slice.
-        unsafe { write_volatile(byte, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
 }

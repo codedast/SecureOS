@@ -1,0 +1,20 @@
+Write the SecureOS disk-unlock program as user/src/bin/login.rs. Return the COMPLETE file. #![no_std] #![no_main], NO heap, no drawing. End with `user::entry!(main);` and define `fn main()`. Do not ask questions.
+
+PURPOSE: this small program alone holds the disk passphrase and the only capability that can unlock the disk. The compositor draws the login screen but never sees the passphrase buffer or the unlock capability: it forwards key events here and draws what this program reports.
+
+CAPS: h0 RECV key events from the compositor; h1 SEND to the file server (kernel badge 7 = unlock only); h2 RECV file server replies; h3 SEND status to the compositor.
+USER API (crate user): recv(cap, &mut buf) -> Result<Recv { len: usize, cap: Option<u64>, badge: u64 }, i64> (Err(-11) = no message); send_bytes(cap, &[u8]) -> Result<u64, i64>; yield_now().
+If a received message carries a capability (Recv.cap is Some(c)), call user::cap_drop(c) and ignore the message.
+
+EVENTS on h0: [b'c', byte] printable character (accept only 32..=126); [b'b'] backspace; [b'x'] clear the field (Escape); [b'e'] Enter (submit). Ignore anything else.
+FILE SERVER: unlock request [b'U', 0, passphrase (1..=32 bytes)]; reply [b'O', ...] success or [b'E', reason] with reason "wrong passphrase", "locked out", "already unlocked" or other text. The server itself enforces 3 tries.
+STATUS to the compositor on h3: [b'S', len u8 (number of typed characters, never the characters), state u8, failures u8, msg u8].
+  state: 0 Typing, 1 Waiting, 2 LockedOut, 3 Unlocked.
+  msg: 0 none, 1 "Unlocking...", 2 "Enter your passphrase", 3 "Wrong passphrase. Try again.", 4 locked out, 5 "File server unavailable", 6 "Could not unlock the disk".
+  Send the status once at start and after every change. Retry sending a status (yield in between, at most 1000 tries) if send_bytes fails.
+LOGIC (exactly like this):
+  Typing: printable appends if len < 32; backspace removes the last char (zero that byte); clear zeroizes the whole buffer and len = 0; Enter with len 0 -> msg 2; Enter with len >= 1 -> build [b'U', 0, pass...] in a local [u8; 34], send on h1, then ZEROIZE the local request and the pass buffer (core::ptr::write_volatile per byte + core::sync::atomic::compiler_fence(SeqCst), in one helper fn with a // SAFETY: comment), len = 0; if the send succeeded state Waiting msg 1, else state Typing msg 5.
+  Waiting: ignore key events. On a reply from h2 (only while Waiting): [b'O', ..] or text starting "already unlocked" -> Unlocked (msg 0); "locked out" -> LockedOut msg 4; "wrong passphrase" -> failures += 1 (saturating), back to Typing with msg 3, but if failures >= 3 -> LockedOut msg 4; anything else -> Typing msg 6. Zeroize the reply buffer after each reply.
+  LockedOut / Unlocked: ignore everything. After Unlocked, send the final status, zeroize everything, then loop forever on yield_now() (keep the process alive, do nothing).
+LOOP: drain up to 16 events from h0 and up to 4 replies from h2 per iteration, then yield_now().
+Rules: the passphrase exists only in one [u8; 32] buffer and the local request; never log it, never send it anywhere except h1; no unwrap/panic; bounds-check everything.

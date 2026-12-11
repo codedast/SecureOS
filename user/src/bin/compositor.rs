@@ -74,8 +74,16 @@ const FILES_BADGE: u64 = 22;
 const EDITOR_BADGE: u64 = 20;
 /// The security guardian: the only sender whose alerts are shown.
 const GUARDIAN_BADGE: u64 = 24;
-/// The AI assistant: may only REQUEST the typed tools in `assistant_tool`.
+/// The AI assistant's window. Its tool requests go to the broker, not here.
+#[allow(dead_code)]
 const ASSISTANT_BADGE: u64 = 25;
+/// The login program's status messages.
+const LOGIN_BADGE: u64 = 27;
+/// The tool broker: commands (28) and its System Log channel (29).
+const BROKER_BADGE: u64 = 28;
+const BROKER_LOG_BADGE: u64 = 29;
+/// h10: decisions back to the tool broker.
+const BROKER: u64 = 10;
 /// The guardian's System Log channel (the shared log channel is badge 0).
 const GUARDIAN_LOG_BADGE: u64 = 26;
 /// Log tags only trusted writers may use: the compositor writes audit lines
@@ -679,37 +687,33 @@ impl Desktop {
         self.output(1, &line[..n]);
     }
 
-    fn assistant_reply(&self, tool: u8, result: u8) {
-        if let Some(a) = CLIENTS.iter().position(|c| c.badge == ASSISTANT_BADGE) {
-            self.event(BUILTIN_COUNT + a, &[b'a', tool, result]);
-        }
+    /// Tells the tool broker how a request ended: 1 done, 0 denied, 2 failed.
+    fn broker_reply(&self, tool: u8, result: u8) {
+        let _ = send(BROKER, &[b'd', tool, result], None);
     }
 
-    /// A typed tool request from the AI assistant. Harmless tools run at once;
-    /// sensitive ones open a dialog that only the user can answer.
-    fn assistant_tool(&mut self, tool: u8, arg: u8) {
-        const APPS: [(u8, &[u8]); 5] = [(0, b"Terminal"), (3, b"Text Editor"), (4, b"Linux Terminal"), (5, b"Files"), (6, b"Settings")];
-        const BACKGROUNDS: [&[u8]; 3] = [b"Blue", b"Green", b"Dark"];
-        match tool {
-            b'o' => match APPS.iter().find(|(i, _)| *i == arg) {
-                Some(&(i, name)) if (i as usize) < BUILTIN_COUNT || self.clients[i as usize - BUILTIN_COUNT].created() => {
-                    self.raise(i as usize);
-                    self.audit(&[b"open app ", name, b": done (harmless, no approval needed)"]);
-                    self.assistant_reply(tool, 1);
-                }
-                _ => { self.audit(&[b"open app: refused (not an allowed app)"]); self.assistant_reply(tool, 2); }
-            },
-            b'w' if (arg as usize) < WALLPAPERS.len() && self.confirm.is_none() => {
-                let name = BACKGROUNDS[arg as usize];
-                let mut text = [0u8; 80];
-                let msg: &[&[u8]] = &[b"Change the desktop background to ", name, b"."];
-                let mut n = 0;
-                for part in msg { text[n..n + part.len()].copy_from_slice(part); n += part.len(); }
-                self.confirm = Some(confirm::Confirm::new(tool, arg, &text[..n]));
-                self.audit(&[b"change background to ", name, b": asked the user"]);
+    /// A command from the tool broker (badge 28; the assistant itself has no
+    /// way to reach this code). Harmless: [b'o', app]. Sensitive: [b'Q', tool,
+    /// arg, len, text] only OPENS a dialog; the action runs in `decide`, after
+    /// a real user click, so even the broker cannot skip the user.
+    fn broker_command(&mut self, bytes: &[u8]) {
+        const APPS: [u8; 5] = [0, 3, 4, 5, 6];
+        match *bytes {
+            [b'o', app] => {
+                let i = app as usize;
+                let ok = APPS.contains(&app)
+                    && (i < BUILTIN_COUNT || self.clients[i - BUILTIN_COUNT].created());
+                if ok { self.raise(i); }
+                self.broker_reply(b'o', if ok { 1 } else { 2 });
+            }
+            [b'Q', b'w', arg, len, ref text @ ..]
+                if (arg as usize) < WALLPAPERS.len() && text.len() == len as usize && self.confirm.is_none() =>
+            {
+                self.confirm = Some(confirm::Confirm::new(b'w', arg, text));
                 self.dirty = self.screen;
             }
-            _ => { self.audit(&[b"request refused (unknown tool, bad argument or a dialog is already open)"]); self.assistant_reply(tool, 2); }
+            [b'Q', tool, ..] => self.broker_reply(tool, 2),
+            _ => {}
         }
     }
 
@@ -719,7 +723,7 @@ impl Desktop {
         self.dirty = self.screen;
         if !allow {
             self.audit(&[b"user DENIED the request"]);
-            self.assistant_reply(dialog.tool(), 0);
+            self.broker_reply(dialog.tool(), 0);
             return;
         }
         if dialog.tool() == b'w' && (dialog.arg() as usize) < WALLPAPERS.len() {
@@ -728,7 +732,7 @@ impl Desktop {
                 self.event(BUILTIN_COUNT + s, &[b'w', self.wallpaper as u8]);
             }
             self.audit(&[b"user ALLOWED the request: background changed"]);
-            self.assistant_reply(dialog.tool(), 1);
+            self.broker_reply(dialog.tool(), 1);
         }
     }
 
@@ -1164,8 +1168,12 @@ impl Desktop {
             return;
         }
         // Locked: keys never reach the shell or any client window.
-        if let Some(login) = self.login.as_mut() {
-            if login.key(key) { self.dirty = self.screen; }
+        // The passphrase is never stored here: each key goes straight to the
+        // separate login program, which reports back only how many dots to draw.
+        if self.login.is_some() {
+            if let Some((event, n)) = login::Login::event(key) {
+                let _ = send(login::LOGIN_IN, &event[..n], None);
+            }
             return;
         }
         match key {
@@ -1365,8 +1373,6 @@ fn main() {
             if let Some(slot) = slot {
                 match bytes {
                     [b'D'] => desk.client_dirty(slot),
-                    // Typed tool requests: accepted from the assistant's badge only.
-                    [b'A', tool, arg] if CLIENTS[slot].badge == ASSISTANT_BADGE => desk.assistant_tool(*tool, *arg),
                     [b'N', len, title @ ..] => desk.set_client_title(slot, *len as usize, title),
                     // File portal: Files asks to open one file (already granted
                     // to the editor by the file server) in the Text Editor.
@@ -1401,7 +1407,15 @@ fn main() {
                     _ => {}
                 },
                 10 => desk.output(0, bytes),
-                GUARDIAN_LOG_BADGE => desk.output(1, bytes),
+                GUARDIAN_LOG_BADGE | BROKER_LOG_BADGE => desk.output(1, bytes),
+                BROKER_BADGE => desk.broker_command(bytes),
+                // Status from the login program (it never sends the passphrase).
+                LOGIN_BADGE => if let Some(login) = desk.login.as_mut() {
+                    if login.update(bytes) {
+                        if login.unlocked() { desk.login = None; }
+                        desk.dirty = desk.screen;
+                    }
+                },
                 // Many programs share badge 0: defuse any reserved tag so they
                 // cannot forge audit or guardian lines in the System Log.
                 0 => {
@@ -1417,17 +1431,6 @@ fn main() {
                     desk.output(1, &line[..n]);
                 }
                 _ => {}
-            }
-        }
-        if let Some(login) = desk.login.as_mut() {
-            if let Ok(m) = recv(login::LOGIN_REPLY, &mut msg) {
-                let redraw = msg.get(..m.len).is_some_and(|bytes| login.reply(bytes));
-                if login.unlocked() {
-                    desk.login = None; // Drop zeroizes any leftover input.
-                    desk.dirty = desk.screen;
-                } else if redraw {
-                    desk.dirty = desk.screen;
-                }
             }
         }
         desk.poll_clock();

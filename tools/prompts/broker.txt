@@ -1,0 +1,16 @@
+Write the SecureOS tool broker for the AI assistant as user/src/bin/broker.rs. Return the COMPLETE file. #![no_std] #![no_main], NO heap. End with `user::entry!(main);` and define `fn main()`. Do not ask questions.
+
+PURPOSE: the untrusted AI assistant never talks to the compositor's tool code. It sends tool REQUESTS to this small broker, which applies a fixed policy and writes the audit log. Sensitive tools are shown to the user in a dialog that the compositor draws; the compositor itself only carries them out after a real user click, so even this broker cannot skip the user.
+
+CAPS: h0 RECV requests (kernel badge 25 = the assistant, kernel badge 1 = the compositor; ignore any other badge; if Recv.cap is Some(c) call user::cap_drop(c) and ignore the message); h1 SEND commands to the compositor; h2 SEND audit lines to the System Log (each message one or more lines ending with '\n', <= 200 bytes); h3 SEND notifications to the assistant.
+USER API (crate user): recv(cap, &mut buf) -> Result<Recv { len, cap: Option<u64>, badge: u64 }, i64> (Err(-11) = no message); send_bytes(cap, &[u8]) -> Result<u64, i64>; yield_now(); cap_drop(cap).
+
+FROM THE ASSISTANT (badge 25): [b'A', tool, arg]
+  tool b'o' (open app, harmless): arg must be one of 0 Terminal, 3 Text Editor, 4 Linux Terminal, 5 Files, 6 Settings. Audit "[assistant-audit] open app <Name>: requested (harmless, no approval needed)\n", send [b'o', arg] on h1. The compositor answers with a decision message (below).
+  tool b'w' (change background, SENSITIVE): arg 0 Blue, 1 Green, 2 Dark. Only if no dialog is pending: send on h1 [b'Q', b'w', arg, len u8, text] with text "Change the desktop background to <Name>." ; set pending = true; audit "[assistant-audit] change background to <Name>: asked the user\n".
+  Anything else (unknown tool, bad arg, a dialog already pending, wrong length): audit "[assistant-audit] request refused (not allowed or a dialog is already open)\n" and send [b'a', tool, 2] on h3.
+  Rate limit: at most 10 requests from the assistant per 100_000 loop iterations; extra requests are refused the same way (audit once per window: "[assistant-audit] too many requests, ignoring\n").
+FROM THE COMPOSITOR (badge 1): [b'd', tool, result] with result 1 done, 0 the user denied, 2 failed/invalid.
+  If tool == b'w': pending = false. Forward [b'a', tool, result] on h3. For tool b'o' with result != 1 audit "[assistant-audit] open app failed (app not running)\n". (The compositor writes the ALLOWED/DENIED audit lines itself.)
+LOOP: drain up to 16 messages from h0, increment the loop counter, yield_now().
+No unwrap/panic; bounds-check everything; build texts with a small fixed-buffer writer.
